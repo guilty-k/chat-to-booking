@@ -1,0 +1,53 @@
+import { decide, extractAddress, FakeLlmProvider, parseFaults, stripFaults } from './fake.provider';
+import { LlmEvent, ProviderError } from './types';
+
+async function collect(it: AsyncIterable<LlmEvent>): Promise<LlmEvent[]> {
+  const out: LlmEvent[] = [];
+  for await (const ev of it) out.push(ev);
+  return out;
+}
+
+describe('FakeLlmProvider', () => {
+  const req = (text: string) => ({
+    system: '',
+    messages: [{ role: 'user' as const, text }],
+    tools: [],
+    signal: new AbortController().signal,
+  });
+
+  it('장애 표식을 읽는다', () => {
+    expect(parseFaults('[[fail:503x2]] 안녕')).toMatchObject({ failStatus: 503, failTimes: 2 });
+    expect(parseFaults('[[hang]]').hang).toBe(true);
+    expect(stripFaults('[[slow]] 집이 엉망')).toBe('집이 엉망');
+  });
+
+  it('같은 기록이면 같은 응답을 낸다(재시도해도 tool call ID가 같다)', () => {
+    const msgs = [{ role: 'user' as const, text: '집이 너무 엉망이에요' }];
+    const tools = ['search_services', 'list_slots', 'hold_booking'];
+    expect(decide(msgs, tools)).toEqual(decide(msgs, tools));
+    expect(decide(msgs, tools).toolCalls[0]).toMatchObject({ name: 'search_services' });
+  });
+
+  it('fail:503x1이면 첫 호출만 retryable 오류이고 두 번째는 정상', async () => {
+    const p = new FakeLlmProvider('t', 1);
+    await expect(collect(p.stream(req('[[fail:503x1]] 안녕')))).rejects.toMatchObject({
+      code: 'unavailable',
+      retryable: true,
+    });
+    const events = await collect(p.stream(req('[[fail:503x1]] 안녕')));
+    expect(events.at(-1)).toEqual({ type: 'end' });
+  });
+
+  it('취소 신호를 받으면 aborted로 멈춘다', async () => {
+    const p = new FakeLlmProvider('t', 1);
+    const ac = new AbortController();
+    const pending = collect(p.stream({ ...req('[[hang]]'), signal: ac.signal }));
+    ac.abort();
+    await expect(pending).rejects.toBeInstanceOf(ProviderError);
+  });
+
+  it('주소를 뽑는다', () => {
+    expect(extractAddress('내일 10시, 종로구 율곡로 1')).toBe('종로구 율곡로 1');
+    expect(extractAddress('내일 10시요')).toBe('주소 미입력');
+  });
+});
