@@ -1,0 +1,85 @@
+import {
+  BadRequestException,
+  Body,
+  ConflictException,
+  Controller,
+  Get,
+  HttpCode,
+  Param,
+  ParseUUIDPipe,
+  Post,
+  Req,
+  Res,
+} from '@nestjs/common';
+import { randomUUID } from 'node:crypto';
+import type { Request, Response } from 'express';
+import { parseLastEventId, pipeSse } from './sse';
+import { TurnService } from './turn.service';
+
+@Controller()
+export class TurnsController {
+  constructor(private readonly turns: TurnService) {}
+
+  @Post('conversations')
+  createConversation() {
+    return this.turns.createConversation();
+  }
+
+  @Get('conversations/:id/messages')
+  messages(@Param('id', ParseUUIDPipe) id: string) {
+    return this.turns.listMessages(id);
+  }
+
+  /**
+   * 고객 메시지를 보내고 응답을 SSE로 받는다.
+   * Idempotency-Key가 같으면(네트워크 재시도 등) 새 턴을 만들지 않고 같은 턴의 이벤트를 처음부터 다시 보낸다.
+   */
+  @Post('conversations/:id/turns')
+  async startTurn(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() body: { message?: unknown },
+    @Req() req: Request,
+    @Res() res: Response,
+  ): Promise<void> {
+    const message = typeof body?.message === 'string' ? body.message.trim() : '';
+    if (!message || message.length > 2000) {
+      throw new BadRequestException('message는 1~2000자 문자열이어야 합니다.');
+    }
+    const key = req.header('idempotency-key') ?? randomUUID();
+    if (key.length > 200) throw new BadRequestException('Idempotency-Key가 너무 깁니다.');
+
+    const { turnId, replayed } = await this.turns.startTurn(id, message, key);
+    await pipeSse(req, res, (signal) => this.turns.events(turnId, 0, signal), {
+      'X-Turn-Id': turnId,
+      'X-Idempotent-Replay': String(replayed),
+    });
+  }
+
+  @Get('turns/:id')
+  getTurn(@Param('id', ParseUUIDPipe) id: string) {
+    return this.turns.getTurn(id);
+  }
+
+  /** 끊긴 스트림 이어받기. Last-Event-ID 헤더(또는 ?after=)의 다음 이벤트부터 보낸다. */
+  @Get('turns/:id/events')
+  async events(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Req() req: Request,
+    @Res() res: Response,
+  ): Promise<void> {
+    const after = parseLastEventId(req);
+    await this.turns.getTurn(id);
+    await pipeSse(req, res, (signal) => this.turns.events(id, after, signal));
+  }
+
+  /** 모델 호출만 멈춘다. 이미 시작한 tool 실행은 끝까지 하고 기록한다. */
+  @Post('turns/:id/cancel')
+  @HttpCode(202)
+  async cancel(@Param('id', ParseUUIDPipe) id: string) {
+    const turn = await this.turns.getTurn(id);
+    if (turn.status !== 'running' || !this.turns.cancel(id)) {
+      throw new ConflictException({ code: 'not_running', status: turn.status });
+    }
+    return { id, cancelling: true };
+  }
+}
