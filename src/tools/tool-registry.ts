@@ -1,4 +1,6 @@
 import { Injectable } from '@nestjs/common';
+import { PoolClient } from 'pg';
+import { DbService } from '../db/db.service';
 import { ToolCall, ToolSpec } from '../llm/types';
 
 export interface ToolContext {
@@ -8,7 +10,8 @@ export interface ToolContext {
 
 export interface Tool {
   spec: ToolSpec;
-  run(args: Record<string, unknown>, ctx: ToolContext): Promise<unknown>;
+  /** client는 실행 기록과 같은 트랜잭션이다. 부수 효과는 반드시 이 client로 쓴다. */
+  run(args: Record<string, unknown>, ctx: ToolContext, client: PoolClient): Promise<unknown>;
 }
 
 export interface ToolOutcome {
@@ -18,10 +21,23 @@ export interface ToolOutcome {
   replayed: boolean;
 }
 
-/** LLM이 부를 수 있는 tool 목록과 실행. */
+/** tool이 고객에게 보여 줄 수 있는 실패. 그 밖의 예외는 내부 오류로 감춘다. */
+export class ToolInputError extends Error {}
+
+/**
+ * LLM이 부를 수 있는 tool 목록과 실행.
+ *
+ * 같은 tool call(대화 ID + tool call ID)은 한 번만 실행한다. 모델 재시도·턴 재생으로 같은 tool call이
+ * 다시 와도 저장된 결과를 돌려준다. 실행 기록과 부수 효과를 한 트랜잭션으로 쓰므로
+ * "예약은 됐는데 기록이 없다"거나 그 반대인 상태가 생기지 않는다.
+ *
+ * 예약 확정·결제 tool은 일부러 두지 않는다. 그 단계는 고객이 직접 API를 호출해야 한다.
+ */
 @Injectable()
 export class ToolRegistry {
   protected readonly tools = new Map<string, Tool>();
+
+  constructor(private readonly db: DbService) {}
 
   register(tool: Tool): void {
     this.tools.set(tool.spec.name, tool);
@@ -32,14 +48,53 @@ export class ToolRegistry {
   }
 
   async execute(call: ToolCall, ctx: ToolContext): Promise<ToolOutcome> {
-    const tool = this.tools.get(call.name);
-    if (!tool) {
-      return { status: 'failed', result: { error: 'unknown_tool', name: call.name }, replayed: false };
-    }
-    try {
-      return { status: 'succeeded', result: await tool.run(call.args, ctx), replayed: false };
-    } catch (err) {
-      return { status: 'failed', result: { error: (err as Error).message }, replayed: false };
-    }
+    return this.db.tx(async (c) => {
+      // 같은 키로 동시에 들어오면 뒤쪽 INSERT는 앞 트랜잭션이 끝날 때까지 기다린 뒤 충돌로 끝난다.
+      const inserted = await c.query(
+        `INSERT INTO tool_executions (conversation_id, tool_call_id, turn_id, name, args, status)
+         VALUES ($1, $2, $3, $4, $5, 'running')
+         ON CONFLICT (conversation_id, tool_call_id) DO NOTHING`,
+        [ctx.conversationId, call.id, ctx.turnId, call.name, call.args ?? {}],
+      );
+      if (inserted.rowCount === 0) {
+        const prev = await c.query<{ name: string; status: 'succeeded' | 'failed'; result: unknown }>(
+          'SELECT name, status, result FROM tool_executions WHERE conversation_id = $1 AND tool_call_id = $2',
+          [ctx.conversationId, call.id],
+        );
+        const row = prev.rows[0];
+        if (row.name !== call.name) {
+          return { status: 'failed', result: { error: 'tool_call_id_reused' }, replayed: true };
+        }
+        return { status: row.status, result: row.result, replayed: true };
+      }
+
+      const tool = this.tools.get(call.name);
+      let status: 'succeeded' | 'failed';
+      let result: unknown;
+      if (!tool) {
+        status = 'failed';
+        result = { error: 'unknown_tool', name: call.name };
+      } else {
+        await c.query('SAVEPOINT tool_run');
+        try {
+          result = await tool.run(call.args ?? {}, ctx, c);
+          status = 'succeeded';
+          await c.query('RELEASE SAVEPOINT tool_run');
+        } catch (err) {
+          // 부수 효과는 되돌리고 실패 기록만 남긴다.
+          await c.query('ROLLBACK TO SAVEPOINT tool_run');
+          status = 'failed';
+          result = {
+            error: err instanceof ToolInputError ? err.message : 'tool_internal_error',
+          };
+        }
+      }
+      await c.query(
+        `UPDATE tool_executions SET status = $3, result = $4, finished_at = now()
+         WHERE conversation_id = $1 AND tool_call_id = $2`,
+        [ctx.conversationId, call.id, status, JSON.stringify(result)],
+      );
+      return { status, result, replayed: false };
+    });
   }
 }
