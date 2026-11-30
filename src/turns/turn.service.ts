@@ -174,6 +174,7 @@ export class TurnService implements OnModuleInit, OnApplicationShutdown {
 
     await emit('turn_started', {});
     let partialText = '';
+    let provider: string | undefined;
     try {
       for (let step = 0; step < MAX_MODEL_STEPS; step++) {
         const history = await this.loadHistory(conversationId);
@@ -185,7 +186,7 @@ export class TurnService implements OnModuleInit, OnApplicationShutdown {
           messages: history,
           tools: this.tools.specs(),
           signal,
-        })) {
+        }, provider)) {
           if (ev.type === 'text') {
             partialText += ev.text;
             await emit('text_delta', { text: ev.text });
@@ -193,6 +194,7 @@ export class TurnService implements OnModuleInit, OnApplicationShutdown {
             toolCalls.push(ev.call);
             await emit('tool_call', { ...ev.call });
           } else if (ev.type === 'provider') {
+            provider = ev.name;
             await this.db.query('UPDATE turns SET provider = $2 WHERE id = $1', [turnId, ev.name]);
             await emit('provider', { name: ev.name });
           } else if (ev.type === 'attempt_failed') {

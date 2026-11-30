@@ -10,6 +10,9 @@ import { LlmEvent, LlmMessage, LlmProvider, LlmRequest, ProviderError, ToolCall 
  *   [[stall]]      몇 토큰 낸 뒤 멈춤 (idle timeout 확인)
  *   [[slow]]       토큰 사이 지연을 길게
  *   [[midfail]]    몇 토큰 낸 뒤 503 (출력 뒤 실패)
+ *   [[fail-all:503]] 보조 공급자까지 모두 503
+ *
+ * 표식은 기본 공급자(injectFaults=true)에만 적용된다. 보조 공급자는 fail-all만 따른다.
  */
 export class FakeLlmProvider implements LlmProvider {
   private calls = new Map<string, number>();
@@ -17,6 +20,7 @@ export class FakeLlmProvider implements LlmProvider {
   constructor(
     readonly name = 'fake',
     private readonly tokenDelayMs = Number(process.env.FAKE_LLM_TOKEN_DELAY_MS ?? 15),
+    private readonly injectFaults = true,
   ) {}
 
   async *stream(req: LlmRequest): AsyncIterable<LlmEvent> {
@@ -24,7 +28,11 @@ export class FakeLlmProvider implements LlmProvider {
       | { role: 'user'; text: string }
       | undefined;
     const userText = lastUser?.text ?? '';
-    const faults = parseFaults(userText);
+    const all = parseFaults(userText);
+    const faults: Faults = this.injectFaults
+      ? all
+      : { failStatus: all.failAll, failTimes: undefined };
+    if (this.injectFaults && all.failAll) faults.failStatus = all.failAll;
 
     const callKey = `${userText}#${req.messages.length}`;
     const n = (this.calls.get(callKey) ?? 0) + 1;
@@ -68,6 +76,7 @@ interface Faults {
   stall?: boolean;
   slow?: boolean;
   midfail?: boolean;
+  failAll?: number;
 }
 
 export function parseFaults(text: string): Faults {
@@ -77,6 +86,8 @@ export function parseFaults(text: string): Faults {
     f.failStatus = Number(fail[1]);
     if (fail[2]) f.failTimes = Number(fail[2]);
   }
+  const failAll = /\[\[fail-all:(\d{3})\]\]/.exec(text);
+  if (failAll) f.failAll = Number(failAll[1]);
   f.hang = text.includes('[[hang]]');
   f.stall = text.includes('[[stall]]');
   f.slow = text.includes('[[slow]]');

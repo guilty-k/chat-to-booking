@@ -8,7 +8,11 @@ describe('턴 스트리밍', () => {
   let turns: TurnService;
 
   beforeAll(async () => {
-    ctx = await createTestApp({ FAKE_LLM_TOKEN_DELAY_MS: '5', TURN_IDLE_ABORT_MS: '400' });
+    ctx = await createTestApp({
+      FAKE_LLM_TOKEN_DELAY_MS: '5',
+      TURN_IDLE_ABORT_MS: '400',
+      LLM_RETRY_BASE_MS: '5',
+    });
     await ctx.app.listen(0);
     base = await ctx.app.getUrl();
     base = base.replace('[::1]', 'localhost');
@@ -142,5 +146,23 @@ describe('턴 스트리밍', () => {
     await turns.onModuleInit();
     const r = await readSse(`${base}/turns/${rows[0].id}/events`);
     expect(r.events.at(-1)).toMatchObject({ event: 'turn_failed', data: { code: 'server_restart' } });
+  });
+  it('기본 공급자가 출력 전에 계속 실패하면 재시도 후 보조 공급자로 응답을 끝낸다', async () => {
+    const conv = await newConversation();
+    const r = await readSse(`${base}/conversations/${conv}/turns`, post({ message: '[[fail:503]] 안녕하세요' }));
+    const failures = r.events.filter((e) => e.event === 'attempt_failed').map((e) => e.data.next);
+    expect(failures).toEqual(['retry', 'fallback']);
+    expect(r.events.at(-1)!.event).toBe('turn_completed');
+    const turn = (await (await fetch(`${base}/turns/${r.headers.get('x-turn-id')}`)).json()) as any;
+    expect(turn.provider).toBe('fake-fallback');
+  });
+
+  it('출력 뒤 실패는 재시도하지 않고 failed로 닫으며 본 만큼은 partial로 남긴다', async () => {
+    const conv = await newConversation();
+    const r = await readSse(`${base}/conversations/${conv}/turns`, post({ message: '[[midfail]] 안녕하세요' }));
+    expect(r.events.at(-1)).toMatchObject({ event: 'turn_failed', data: { code: 'unavailable' } });
+    expect(r.events.filter((e) => e.event === 'attempt_failed').map((e) => e.data.next)).toEqual(['give_up']);
+    const msgs = (await (await fetch(`${base}/conversations/${conv}/messages`)).json()) as any;
+    expect(msgs.at(-1).content).toMatchObject({ partial: true });
   });
 });
