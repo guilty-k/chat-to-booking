@@ -1,4 +1,7 @@
 import { Module } from '@nestjs/common';
+import { BookingService } from './booking/booking.service';
+import { BookingTools } from './booking/booking.tools';
+import { BookingsController } from './booking/bookings.controller';
 import { DbModule } from './db/db.module';
 import { HealthController } from './health.controller';
 import { LlmModule } from './llm/llm.module';
@@ -9,7 +12,7 @@ import { TurnsController } from './turns/turns.controller';
 
 @Module({
   imports: [DbModule, LlmModule],
-  controllers: [HealthController, TurnsController],
-  providers: [TurnHub, TurnService, ToolRegistry],
+  controllers: [HealthController, TurnsController, BookingsController],
+  providers: [TurnHub, TurnService, ToolRegistry, BookingTools, BookingService],
 })
 export class AppModule {}
