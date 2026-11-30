@@ -1,0 +1,279 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>chat-to-booking 데모</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #fff; --ink: #1d2433; --muted: #6b7385; --line: #e3e6ec;
+    --accent: #2f6fde; --ok: #1f8a4c; --warn: #b26a00; --err: #c0392b; --chip: #eef2fa;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #14171d; --panel: #1c2029; --ink: #e7eaf0; --muted: #98a0b3; --line: #2c3240;
+      --accent: #6c9cff; --ok: #4cc38a; --warn: #f0b44c; --err: #ff7b6b; --chip: #252b38; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 15px/1.5 system-ui, -apple-system, "Apple SD Gothic Neo", sans-serif; background: var(--bg); color: var(--ink); }
+  header { padding: 14px 20px; border-bottom: 1px solid var(--line); background: var(--panel); display: flex; gap: 12px; align-items: baseline; flex-wrap: wrap; }
+  header h1 { font-size: 17px; margin: 0; }
+  header p { margin: 0; color: var(--muted); font-size: 13px; }
+  main { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); gap: 16px; padding: 16px 20px; height: calc(100vh - 58px); }
+  @media (max-width: 860px) { main { grid-template-columns: 1fr; height: auto; } }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; display: flex; flex-direction: column; min-height: 0; }
+  section h2 { font-size: 13px; color: var(--muted); margin: 0; padding: 10px 14px; border-bottom: 1px solid var(--line); font-weight: 600; display: flex; justify-content: space-between; align-items: center; }
+  #chat { flex: 1; overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 10px; min-height: 300px; }
+  .msg { max-width: 85%; padding: 9px 12px; border-radius: 12px; white-space: pre-wrap; word-break: break-word; }
+  .user { align-self: flex-end; background: var(--accent); color: #fff; border-bottom-right-radius: 4px; }
+  .bot { align-self: flex-start; background: var(--chip); border-bottom-left-radius: 4px; }
+  .bot.partial::after { content: " (중단됨)"; color: var(--warn); font-size: 12px; }
+  .note { align-self: center; font-size: 12px; color: var(--muted); }
+  .note.err { color: var(--err); }
+  .card { align-self: flex-start; border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; min-width: 260px; }
+  .card b { display: block; margin-bottom: 4px; }
+  .card .row { display: flex; gap: 8px; margin-top: 8px; align-items: center; }
+  .status-confirmed { color: var(--ok); font-weight: 600; }
+  .status-expired, .status-cancelled { color: var(--err); font-weight: 600; }
+  form { display: flex; gap: 8px; padding: 10px; border-top: 1px solid var(--line); }
+  input[type=text] { flex: 1; padding: 9px 11px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); color: var(--ink); font: inherit; }
+  button { font: inherit; font-size: 13px; padding: 7px 12px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); color: var(--ink); cursor: pointer; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button:disabled { opacity: .45; cursor: default; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; padding: 10px 10px 0; }
+  .chips button { background: var(--chip); border: none; font-size: 12px; }
+  .controls { display: flex; gap: 6px; }
+  #events { flex: 1; overflow-y: auto; font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; padding: 8px 0; }
+  .ev { display: grid; grid-template-columns: 34px 120px 1fr; gap: 8px; padding: 2px 14px; }
+  .ev .seq { color: var(--muted); text-align: right; }
+  .ev .type { font-weight: 600; }
+  .ev .data { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .ev.t-tool_call .type, .ev.t-tool_result .type { color: var(--accent); }
+  .ev.t-attempt_failed .type { color: var(--warn); }
+  .ev.t-turn_completed .type { color: var(--ok); }
+  .ev.t-turn_failed .type, .ev.t-turn_cancelled .type { color: var(--err); }
+  .ev.sep { color: var(--muted); grid-template-columns: 1fr; padding-top: 8px; }
+  footer { font-size: 12px; color: var(--muted); padding: 8px 14px; border-top: 1px solid var(--line); }
+  code { font-size: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>chat-to-booking</h1>
+  <p>모호한 말 → 서비스 탐색 → 빈 시간 → 예약 홀드 → <b>고객이 직접 확정</b>. 응답은 SSE로 흐르고, 오른쪽에 저장된 이벤트가 그대로 보입니다.</p>
+</header>
+<main>
+  <section>
+    <h2>대화 <span class="controls">
+      <button id="btn-drop" disabled title="브라우저 쪽 연결만 끊습니다. 서버의 턴은 계속 돕니다.">연결 끊기</button>
+      <button id="btn-resume" disabled title="Last-Event-ID 다음 이벤트부터 이어받습니다.">이어받기</button>
+      <button id="btn-cancel" disabled title="모델 호출만 멈춥니다. 시작한 tool 실행은 끝까지 기록됩니다.">응답 취소</button>
+      <button id="btn-new">새 대화</button>
+    </span></h2>
+    <div id="chat"></div>
+    <div class="chips" id="chips"></div>
+    <form id="form">
+      <input id="input" type="text" placeholder="예: 집이 너무 엉망이에요" autocomplete="off">
+      <button class="primary" id="send">보내기</button>
+    </form>
+  </section>
+  <section>
+    <h2>스트림 이벤트 <span id="turn-state"></span></h2>
+    <div id="events"></div>
+    <footer>장애 흉내 표식(가짜 LLM): <code>[[fail:503]]</code> 재시도→보조 공급자, <code>[[midfail]]</code> 출력 뒤 실패, <code>[[slow]]</code> 느린 응답, <code>[[hang]]</code> 첫 토큰 timeout</footer>
+  </section>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+const state = { conv: null, turnId: null, lastSeq: 0, abort: null, bot: null, running: false };
+
+const CHIPS = [
+  '집이 너무 엉망이에요',
+  '에어컨에서 냄새가 나요',
+  '[[fail:503]] 욕실 곰팡이가 심해요',
+  '[[midfail]] 냉장고 청소가 필요해요',
+  '[[slow]] 이사 들어가기 전에 청소하고 싶어요',
+];
+for (const c of CHIPS) {
+  const b = document.createElement('button');
+  b.type = 'button'; b.textContent = c;
+  b.onclick = () => { $('input').value = c; $('input').focus(); };
+  $('chips').appendChild(b);
+}
+
+function add(cls, text) {
+  const el = document.createElement('div');
+  el.className = cls; el.textContent = text;
+  $('chat').appendChild(el); $('chat').scrollTop = 1e9;
+  return el;
+}
+
+function logEvent(ev) {
+  const row = document.createElement('div');
+  row.className = 'ev t-' + ev.event;
+  const data = JSON.stringify(ev.data);
+  row.innerHTML = '<span class="seq"></span><span class="type"></span><span class="data"></span>';
+  row.children[0].textContent = ev.id;
+  row.children[1].textContent = ev.event;
+  row.children[2].textContent = data;
+  row.children[2].title = data;
+  $('events').appendChild(row); $('events').scrollTop = 1e9;
+}
+function logSep(text) {
+  const row = document.createElement('div');
+  row.className = 'ev sep'; row.textContent = '— ' + text;
+  $('events').appendChild(row); $('events').scrollTop = 1e9;
+}
+
+function setRunning(on) {
+  state.running = on;
+  $('send').disabled = on;
+  $('btn-drop').disabled = !on || !state.abort;
+  $('btn-cancel').disabled = !on;
+  $('btn-resume').disabled = !on || !!state.abort;
+  $('turn-state').textContent = on ? '진행 중…' : '';
+}
+
+async function newConversation() {
+  const res = await fetch('/conversations', { method: 'POST' });
+  state.conv = (await res.json()).id;
+  $('chat').innerHTML = ''; $('events').innerHTML = '';
+  add('note', '새 대화 ' + state.conv.slice(0, 8));
+}
+
+function handle(ev) {
+  state.lastSeq = ev.id;
+  logEvent(ev);
+  const d = ev.data;
+  switch (ev.event) {
+    case 'text_delta':
+      if (!state.bot) state.bot = add('msg bot', '');
+      state.bot.textContent += d.text; $('chat').scrollTop = 1e9;
+      break;
+    case 'tool_call':
+      state.bot = null;
+      add('note', '🔧 ' + d.name + ' 실행');
+      break;
+    case 'tool_result':
+      if (d.name === 'hold_booking' && d.result && d.result.status === 'held') holdCard(d.result);
+      break;
+    case 'attempt_failed':
+      add('note', '⚠ ' + d.provider + ' ' + d.code + ' → ' + ({ retry: '재시도', fallback: '보조 공급자로 전환', give_up: '포기' })[d.next]);
+      if (d.next !== 'give_up') state.bot = null;
+      break;
+    case 'turn_completed':
+      state.bot = null; setRunning(false);
+      break;
+    case 'turn_failed':
+    case 'turn_cancelled':
+      if (state.bot) state.bot.classList.add('partial');
+      state.bot = null; setRunning(false);
+      add('note err', (ev.event === 'turn_failed' ? '응답 실패: ' : '응답 취소: ') + (d.code || '') + (d.message ? ' — ' + d.message : ''));
+      break;
+  }
+}
+
+async function consume(res) {
+  const reader = res.body.getReader();
+  const dec = new TextDecoder();
+  let buf = '';
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, { stream: true });
+    let i;
+    while ((i = buf.indexOf('\n\n')) >= 0) {
+      const block = buf.slice(0, i); buf = buf.slice(i + 2);
+      let id, event, data = [];
+      for (const line of block.split('\n')) {
+        if (line.startsWith('id: ')) id = Number(line.slice(4));
+        else if (line.startsWith('event: ')) event = line.slice(7);
+        else if (line.startsWith('data: ')) data.push(line.slice(6));
+      }
+      if (id !== undefined) handle({ id, event, data: JSON.parse(data.join('\n')) });
+    }
+  }
+}
+
+async function stream(url, init) {
+  state.abort = new AbortController();
+  setRunning(true);
+  try {
+    const res = await fetch(url, { ...init, signal: state.abort.signal });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      add('note err', '요청 실패 ' + res.status + ' ' + (body.message || body.code || ''));
+      state.abort = null; setRunning(false); return;
+    }
+    if (res.headers.get('x-turn-id')) state.turnId = res.headers.get('x-turn-id');
+    if (res.headers.get('x-idempotent-replay') === 'true') logSep('같은 Idempotency-Key — 기존 턴 재생');
+    await consume(res);
+  } catch (e) {
+    if (e.name !== 'AbortError') add('note err', String(e));
+  }
+  state.abort = null;
+  setRunning(state.running);
+}
+
+$('form').onsubmit = async (e) => {
+  e.preventDefault();
+  const text = $('input').value.trim();
+  if (!text || state.running) return;
+  if (!state.conv) await newConversation();
+  $('input').value = '';
+  add('msg user', text);
+  state.bot = null; state.lastSeq = 0;
+  logSep('새 턴');
+  await stream('/conversations/' + state.conv + '/turns', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'idempotency-key': crypto.randomUUID() },
+    body: JSON.stringify({ message: text }),
+  });
+};
+
+$('btn-drop').onclick = () => {
+  state.abort?.abort();
+  logSep('연결 끊김 (마지막 seq ' + state.lastSeq + ') — 서버는 계속 생성합니다');
+  add('note', '연결을 끊었습니다. "이어받기"로 놓친 부분부터 받습니다.');
+};
+$('btn-resume').onclick = async () => {
+  logSep('이어받기 Last-Event-ID: ' + state.lastSeq);
+  await stream('/turns/' + state.turnId + '/events', { headers: { 'last-event-id': String(state.lastSeq) } });
+};
+$('btn-cancel').onclick = async () => {
+  const res = await fetch('/turns/' + state.turnId + '/cancel', { method: 'POST' });
+  if (res.status !== 202) add('note err', '취소할 수 없는 상태입니다');
+  if (!state.abort) $('btn-resume').click();
+};
+$('btn-new').onclick = () => { if (!state.running) newConversation(); };
+
+function holdCard(r) {
+  const card = document.createElement('div');
+  card.className = 'card';
+  const when = new Date(r.startsAt).toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: 'numeric', timeZone: 'Asia/Seoul' });
+  card.innerHTML = '<b>예약 홀드</b><div class="info"></div><div class="row"><button class="primary">예약 확정</button><button>홀드 취소</button><span class="left"></span></div><div class="st"></div>';
+  card.querySelector('.info').textContent = when + ' · ' + r.price.toLocaleString('ko-KR') + '원';
+  const [ok, no] = card.querySelectorAll('button');
+  const left = card.querySelector('.left'), st = card.querySelector('.st');
+  const until = new Date(r.holdExpiresAt).getTime();
+  const tick = setInterval(() => {
+    const s = Math.max(0, Math.round((until - Date.now()) / 1000));
+    left.textContent = s ? Math.floor(s / 60) + '분 ' + (s % 60) + '초 남음' : '만료';
+    if (!s) clearInterval(tick);
+  }, 500);
+  const act = async (path) => {
+    const res = await fetch('/bookings/' + r.bookingId + '/' + path, { method: 'POST' });
+    const body = await res.json();
+    const status = res.ok ? body.status : body.status || 'error';
+    st.className = 'st status-' + status;
+    st.textContent = ({ confirmed: '확정됨', cancelled: '취소됨', expired: '홀드가 만료되었습니다' })[status] || status;
+    if (status !== 'held') { ok.disabled = no.disabled = true; clearInterval(tick); left.textContent = ''; }
+  };
+  ok.onclick = () => act('confirm');
+  no.onclick = () => act('cancel');
+  $('chat').appendChild(card); $('chat').scrollTop = 1e9;
+}
+
+newConversation();
+</script>
+</body>
+</html>
