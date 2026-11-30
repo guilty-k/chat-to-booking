@@ -1,0 +1,40 @@
+{
+  "name": "chat-to-booking",
+  "version": "0.1.0",
+  "private": true,
+  "description": "고객의 자연어 대화를 서비스 탐색·예약 홀드·사용자 확인으로 잇는 LLM 백엔드 (NestJS + PostgreSQL)",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json && cp -R src/db/migrations dist/db/",
+    "start": "node dist/main.js",
+    "dev": "ts-node --transpile-only src/main.ts",
+    "migrate": "ts-node --transpile-only src/db/migrate-cli.ts",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "jest --selectProjects unit --passWithNoTests",
+    "test:int": "jest --selectProjects int --runInBand",
+    "db:up": "docker compose up -d --wait postgres"
+  },
+  "dependencies": {
+    "@nestjs/common": "^11.1.0",
+    "@nestjs/core": "^11.1.0",
+    "@nestjs/platform-express": "^11.1.0",
+    "pg": "^8.23.1",
+    "reflect-metadata": "^0.2.2",
+    "rxjs": "^7.8.2"
+  },
+  "devDependencies": {
+    "@nestjs/testing": "^11.1.0",
+    "@types/express": "^5.0.6",
+    "@types/jest": "^30.0.0",
+    "@types/node": "^22.0.0",
+    "@types/pg": "^8.23.1",
+    "@types/supertest": "^7.2.1",
+    "jest": "^30.5.2",
+    "supertest": "^7.3.2",
+    "ts-jest": "^29.4.15",
+    "ts-node": "^10.9.2",
+    "typescript": "~5.9.3"
+  }
+}
