@@ -12,3 +12,15 @@ services:
       interval: 2s
       timeout: 3s
       retries: 20
+
+  app:
+    build: .
+    profiles: ["app"]
+    environment:
+      DATABASE_URL: postgres://app:app@postgres:5432/chat_to_booking
+      FAKE_LLM_TOKEN_DELAY_MS: "30"
+    ports:
+      - "3000:3000"
+    depends_on:
+      postgres:
+        condition: service_healthy

@@ -1,0 +1,23 @@
+# Render 블루프린트(무료 플랜). Render 대시보드에서 이 레포를 Blueprint로 연결하면 앱과 PostgreSQL이 함께 만들어진다.
+# 무료 웹 서비스는 15분 동안 요청이 없으면 잠들고, 무료 PostgreSQL은 생성 30일 뒤 만료된다.
+services:
+  - type: web
+    name: chat-to-booking
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: chat-to-booking-db
+          property: connectionString
+      - key: FAKE_LLM_TOKEN_DELAY_MS
+        value: "30"
+      - key: LLM_PROVIDER
+        value: fake
+
+databases:
+  - name: chat-to-booking-db
+    plan: free
+    databaseName: chat_to_booking
+    user: app
