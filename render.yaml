@@ -7,6 +7,9 @@ services:
     plan: free
     healthCheckPath: /health
     envVars:
+      # Render의 PORT 기본값은 10000이다. 이미지와 같은 3000으로 고정해 포트 감지에 기대지 않는다.
+      - key: PORT
+        value: "3000"
       - key: DATABASE_URL
         fromDatabase:
           name: chat-to-booking-db
@@ -19,5 +22,7 @@ services:
 databases:
   - name: chat-to-booking-db
     plan: free
+    # 생략하면 최신 메이저(18)가 된다. 로컬·CI와 같은 16으로 맞춘다.
+    postgresMajorVersion: "16"
     databaseName: chat_to_booking
     user: app
