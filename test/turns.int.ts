@@ -136,16 +136,6 @@ describe('턴 스트리밍', () => {
     await settle(turnId);
   });
 
-  it('서버가 재시작되면 남은 running 턴을 failed(server_restart)로 닫는다', async () => {
-    const conv = await newConversation();
-    const rows = await ctx.db.query<{ id: string }>(
-      `INSERT INTO turns (conversation_id, idempotency_key) VALUES ($1, 'orphan') RETURNING id`,
-      [conv],
-    );
-    await turns.onModuleInit();
-    const r = await readSse(`${base}/turns/${rows[0].id}/events`, { headers: auth() });
-    expect(r.events.at(-1)).toMatchObject({ event: 'turn_failed', data: { code: 'server_restart' } });
-  });
   it('기본 공급자가 출력 전에 계속 실패하면 재시도 후 보조 공급자로 응답을 끝낸다', async () => {
     const conv = await newConversation();
     const r = await readSse(`${base}/conversations/${conv}/turns`, post({ message: '[[fail:503]] 안녕하세요' }, auth()));

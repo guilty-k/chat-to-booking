@@ -82,13 +82,16 @@ export class TurnsController {
     await pipeSse(req, res, (signal) => this.turns.events(id, after, signal));
   }
 
-  /** 모델 호출만 멈춘다. 이미 시작한 tool 실행은 끝까지 하고 기록한다. */
+  /**
+   * 모델 호출만 멈춘다. 이미 시작한 tool 실행은 끝까지 하고 기록한다.
+   * 턴이 다른 인스턴스에서 돌고 있으면 그쪽에 신호를 보낸다. 202는 "요청을 받았다"는 뜻이고, 결과는 종료 이벤트로 온다.
+   */
   @Post('turns/:id/cancel')
   @HttpCode(202)
   async cancel(@Param('id', ParseUUIDPipe) id: string, @Req() req: Request) {
     await this.access.turn(req, id);
     const turn = await this.turns.getTurn(id);
-    if (turn.status !== 'running' || !this.turns.cancel(id)) {
+    if (turn.status !== 'running' || !(await this.turns.cancel(id))) {
       throw new ConflictException({ code: 'not_running', status: turn.status });
     }
     return { id, cancelling: true };

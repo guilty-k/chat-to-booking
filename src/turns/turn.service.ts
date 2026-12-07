@@ -6,7 +6,9 @@ import {
   OnApplicationShutdown,
   OnModuleInit,
 } from '@nestjs/common';
+import { randomUUID } from 'node:crypto';
 import { DbService, Queryable } from '../db/db.service';
+import { PgBus } from '../db/pg-bus';
 import { ModelCaller } from '../llm/model-caller';
 import { LlmMessage, ProviderError, ToolCall } from '../llm/types';
 import { ToolRegistry } from '../tools/tool-registry';
@@ -34,30 +36,102 @@ export class TurnService implements OnModuleInit, OnApplicationShutdown {
   private readonly log = new Logger(TurnService.name);
   /** 테스트에서 백그라운드 실행이 끝나기를 기다리려고 둔다. */
   readonly running = new Map<string, Promise<void>>();
+  /** 이 프로세스의 이름. 턴의 owner로 적는다. 재시작하면 새 이름이 된다. */
+  readonly instanceId = randomUUID();
+  private readonly heartbeatMs = Number(process.env.TURN_HEARTBEAT_MS ?? 5000);
+  private readonly leaseTtlMs = Number(process.env.TURN_LEASE_TTL_MS ?? 20_000);
+  private readonly reapIntervalMs = Number(process.env.TURN_REAP_INTERVAL_MS ?? 5000);
+  private readonly pollFallbackMs = Number(process.env.TURN_POLL_FALLBACK_MS ?? 2000);
+  private timers: NodeJS.Timeout[] = [];
 
   constructor(
     private readonly db: DbService,
+    private readonly bus: PgBus,
     private readonly hub: TurnHub,
     private readonly model: ModelCaller,
     private readonly tools: ToolRegistry,
   ) {}
 
   /**
+   * 인스턴스 사이 신호를 받고, 임대 갱신과 회수 작업을 건다.
+   *
    * 프로세스가 죽으면 그 안에서 돌던 턴은 이어서 돌릴 수 없다(모델 스트림이 사라진다).
-   * 시작할 때 남아 있는 running 턴을 failed로 닫아, 구독자가 영원히 기다리지 않게 한다.
-   * 인스턴스가 하나라는 가정이다(README "한계" 참고).
+   * 그래서 도는 동안 heartbeat를 갱신하고, heartbeat가 멈춘 running 턴은 어느 인스턴스든 failed로 닫는다.
+   * 시작할 때 running 턴을 전부 닫으면 안 된다. 다른 인스턴스에서 멀쩡히 도는 턴까지 닫게 된다.
    */
-  async onModuleInit(): Promise<void> {
-    const exists = await this.db.query<{ t: string | null }>(`SELECT to_regclass('turns')::text AS t`);
-    if (!exists[0]?.t) return;
-    const stale = await this.db.query<{ id: string }>(`SELECT id FROM turns WHERE status = 'running'`);
-    for (const { id } of stale) {
-      await this.finish(id, 'failed', 'server_restart', '서버가 다시 시작되어 응답이 중단되었습니다.');
-    }
+  onModuleInit(): void {
+    this.bus.on('turn_ev', (turnId) => this.hub.wakeRemote(turnId));
+    this.bus.on('turn_ctl', (payload) => {
+      const [op, turnId] = payload.split(':');
+      if (op === 'cancel') this.hub.cancel(turnId, 'user_cancel');
+      else if (op === 'seen') this.hub.touch(turnId);
+    });
+    this.bus.onReconnect(() => this.hub.wakeAllRemote());
+
+    const every = (ms: number, what: string, fn: () => Promise<unknown>) => {
+      if (ms <= 0) return;
+      const t = setInterval(() => {
+        fn().catch((err) => this.log.warn(`${what} failed: ${err}`));
+      }, ms);
+      t.unref();
+      this.timers.push(t);
+    };
+    every(this.heartbeatMs, 'heartbeat', () => this.heartbeat());
+    every(this.reapIntervalMs, 'reap', () => this.reapStale());
   }
 
   onApplicationShutdown(): void {
+    for (const t of this.timers) clearInterval(t);
     this.hub.cancelAll('shutdown');
+  }
+
+  /** 이 인스턴스가 돌리는 턴의 임대를 갱신한다. */
+  async heartbeat(): Promise<void> {
+    if (this.running.size === 0) return;
+    await this.db.query(`UPDATE turns SET heartbeat_at = now() WHERE owner = $1 AND status = 'running'`, [
+      this.instanceId,
+    ]);
+  }
+
+  /**
+   * 임대가 끊긴(소유 인스턴스가 죽은) running 턴을 failed(owner_lost)로 닫는다.
+   * 여러 인스턴스가 동시에 돌려도 SKIP LOCKED로 같은 턴을 두 번 닫지 않는다.
+   */
+  async reapStale(): Promise<number> {
+    return this.db.tx(async (c) => {
+      const stale = await c.query<{ id: string }>(
+        `SELECT id FROM turns
+         WHERE status = 'running' AND heartbeat_at < now() - make_interval(secs => $1)
+         ORDER BY heartbeat_at LIMIT 50
+         FOR UPDATE SKIP LOCKED`,
+        [this.leaseTtlMs / 1000],
+      );
+      for (const { id } of stale.rows) {
+        const next = await c.query<{ seq: number }>(
+          'SELECT COALESCE(MAX(seq), 0) + 1 AS seq FROM turn_events WHERE turn_id = $1',
+          [id],
+        );
+        const message = '응답을 만들던 서버가 중단되어 응답이 끊겼습니다.';
+        await c.query(
+          `UPDATE turns SET status = 'failed', error_code = 'owner_lost', error_message = $2, finished_at = now()
+           WHERE id = $1`,
+          [id, message],
+        );
+        await this.insertEvent(c, id, { seq: next.rows[0].seq, type: 'turn_failed', data: { code: 'owner_lost', message } });
+      }
+      return stale.rowCount ?? 0;
+    });
+  }
+
+  /** 이벤트 저장과 다른 인스턴스로 가는 신호를 한 문장으로 보낸다. 트랜잭션 안이면 신호는 커밋 때 나간다. */
+  private async insertEvent(client: Queryable, turnId: string, ev: TurnEvent): Promise<void> {
+    await client.query(
+      `WITH i AS (
+         INSERT INTO turn_events (turn_id, seq, type, data) VALUES ($1, $2, $3, $4) RETURNING turn_id
+       )
+       SELECT pg_notify('turn_ev', turn_id::text) FROM i`,
+      [turnId, ev.seq, ev.type, ev.data],
+    );
   }
 
   async createConversation(tokenHash: Buffer): Promise<{ id: string }> {
@@ -99,9 +173,9 @@ export class TurnService implements OnModuleInit, OnApplicationShutdown {
         if (conv.rowCount === 0) throw new NotFoundException('conversation not found');
 
         const inserted = await c.query<{ id: string }>(
-          `INSERT INTO turns (conversation_id, idempotency_key) VALUES ($1, $2)
+          `INSERT INTO turns (conversation_id, idempotency_key, owner, heartbeat_at) VALUES ($1, $2, $3, now())
            ON CONFLICT (conversation_id, idempotency_key) DO NOTHING RETURNING id`,
-          [conversationId, idempotencyKey],
+          [conversationId, idempotencyKey, this.instanceId],
         );
         if (inserted.rows[0]) {
           const turnId = inserted.rows[0].id;
@@ -140,8 +214,14 @@ export class TurnService implements OnModuleInit, OnApplicationShutdown {
     return result;
   }
 
-  cancel(turnId: string): boolean {
-    return this.hub.cancel(turnId, 'user_cancel');
+  /**
+   * 이 인스턴스에서 도는 턴이면 바로 멈추고, 아니면 소유 인스턴스에 신호를 보낸다.
+   * 신호를 보낸 경우 실제로 멈췄는지는 턴의 종료 이벤트로 확인한다.
+   */
+  async cancel(turnId: string): Promise<boolean> {
+    if (this.hub.isLocal(turnId)) return this.hub.cancel(turnId, 'user_cancel');
+    await this.bus.notify('turn_ctl', `cancel:${turnId}`);
+    return true;
   }
 
   // ---------------------------------------------------------------- 실행
@@ -150,27 +230,37 @@ export class TurnService implements OnModuleInit, OnApplicationShutdown {
     let seq = 0;
     const write = async (type: string, data: Record<string, unknown>, client: Queryable) => {
       const ev: TurnEvent = { seq: ++seq, type, data };
-      await client.query('INSERT INTO turn_events (turn_id, seq, type, data) VALUES ($1, $2, $3, $4)', [
-        turnId,
-        ev.seq,
-        type,
-        data,
-      ]);
+      await this.insertEvent(client, turnId, ev);
       return ev;
     };
     const emit = async (type: string, data: Record<string, unknown>) => {
       this.hub.publish(turnId, await write(type, data, this.db.pool));
     };
-    /** 상태 변경과 종료 이벤트를 한 트랜잭션으로 쓰고, 커밋 뒤에 구독자에게 알린다. */
-    const end = async (status: 'completed' | 'failed' | 'cancelled', code: string | null, message: string | null) => {
+    /**
+     * 상태 변경과 종료 이벤트(끊긴 응답이면 본 만큼의 partial 기록까지)를 한 트랜잭션으로 쓰고, 커밋 뒤에 구독자에게 알린다.
+     * 턴이 이미 닫혀 있으면(임대가 끊겨 다른 인스턴스가 회수함) 아무것도 쓰지 않는다.
+     */
+    const end = async (
+      status: 'completed' | 'failed' | 'cancelled',
+      code: string | null,
+      message: string | null,
+      partial = '',
+    ) => {
       const ev = await this.db.tx(async (c) => {
-        await c.query(
-          `UPDATE turns SET status = $2, error_code = $3, error_message = $4, finished_at = now() WHERE id = $1`,
+        const u = await c.query(
+          `UPDATE turns SET status = $2, error_code = $3, error_message = $4, finished_at = now()
+           WHERE id = $1 AND status = 'running'`,
           [turnId, status, code, message],
         );
+        if (u.rowCount === 0) return undefined;
+        if (partial) {
+          // 출력 도중 끊긴 응답도 고객이 본 만큼은 기록에 남긴다.
+          await this.appendMessage(conversationId, turnId, 'assistant', { text: partial, toolCalls: [], partial: true }, c);
+        }
         return write(`turn_${status}`, code ? { code, message } : {}, c);
       });
-      this.hub.publish(turnId, ev);
+      if (ev) this.hub.publish(turnId, ev);
+      else this.log.warn(`turn ${turnId}: 이미 닫힌 턴이라 ${status} 기록을 건너뜁니다.`);
     };
 
     await emit('turn_started', {});
@@ -228,48 +318,17 @@ export class TurnService implements OnModuleInit, OnApplicationShutdown {
       }
       await end('completed', null, null);
     } catch (err) {
-      if (partialText) {
-        // 출력 도중 끊긴 응답도 고객이 본 만큼은 기록에 남긴다.
-        await this.appendMessage(conversationId, turnId, 'assistant', {
-          text: partialText,
-          toolCalls: [],
-          partial: true,
-        });
-      }
       if (signal.aborted) {
         const reason = String(signal.reason as AbortReason);
-        await end('cancelled', reason, null);
+        await end('cancelled', reason, null, partialText);
       } else {
         const pe = err instanceof ProviderError ? err : undefined;
-        await end('failed', pe?.code ?? 'internal', pe ? pe.message : '응답 생성 중 오류가 발생했습니다.');
-        if (!pe) this.log.error(err);
+        // 회수된 턴에 이어 쓰려 하면 종료 이벤트와 seq가 겹쳐 PK 위반이 난다. 그게 "임대를 잃었다"는 신호다.
+        const fenced = (err as { code?: string; constraint?: string }).constraint === 'turn_events_pkey';
+        await end('failed', pe?.code ?? 'internal', pe ? pe.message : '응답 생성 중 오류가 발생했습니다.', partialText);
+        if (!pe && !fenced) this.log.error(err);
       }
     }
-  }
-
-  /** 다른 곳에서 돌던 턴을 닫는다(시작 시 복구용). 다음 seq는 DB에서 구한다. */
-  private async finish(
-    turnId: string,
-    status: 'completed' | 'failed' | 'cancelled',
-    code: string | null,
-    message: string | null,
-  ): Promise<void> {
-    await this.db.tx(async (c) => {
-      const next = await c.query<{ seq: number }>(
-        'SELECT COALESCE(MAX(seq), 0) + 1 AS seq FROM turn_events WHERE turn_id = $1',
-        [turnId],
-      );
-      await c.query(
-        `UPDATE turns SET status = $2, error_code = $3, error_message = $4, finished_at = now() WHERE id = $1`,
-        [turnId, status, code, message],
-      );
-      await c.query('INSERT INTO turn_events (turn_id, seq, type, data) VALUES ($1, $2, $3, $4)', [
-        turnId,
-        next.rows[0].seq,
-        `turn_${status}`,
-        code ? { code, message } : {},
-      ]);
-    });
   }
 
   private async appendMessage(
@@ -277,8 +336,9 @@ export class TurnService implements OnModuleInit, OnApplicationShutdown {
     turnId: string,
     role: 'assistant' | 'tool',
     content: Record<string, unknown>,
+    client: Queryable = this.db.pool,
   ): Promise<void> {
-    await this.db.query(
+    await client.query(
       'INSERT INTO messages (conversation_id, turn_id, role, content) VALUES ($1, $2, $3, $4)',
       [conversationId, turnId, role, content],
     );
@@ -302,7 +362,7 @@ export class TurnService implements OnModuleInit, OnApplicationShutdown {
   /**
    * afterSeq 다음 이벤트부터 종료 이벤트까지 차례로 돌려준다.
    * 실시간 구독을 먼저 걸고 DB를 읽어서, 그 사이에 나온 이벤트도 놓치지 않는다(seq로 중복 제거).
-   * 이 프로세스에서 돌지 않는 턴(이미 끝났거나 다른 인스턴스)은 DB를 짧게 폴링한다.
+   * 다른 인스턴스에서 도는 턴은 NOTIFY 신호가 올 때마다 DB를 읽는다. 폴링은 신호를 놓쳤을 때의 안전망이다.
    */
   async *events(turnId: string, afterSeq: number, signal: AbortSignal): AsyncIterable<TurnEvent> {
     await this.getTurn(turnId);
@@ -312,6 +372,15 @@ export class TurnService implements OnModuleInit, OnApplicationShutdown {
       queue.push(ev);
       wake?.();
     });
+    // 다른 인스턴스의 턴: 신호가 replay 도중에 와도 놓치지 않게 dirty로 표시해 둔다.
+    let dirty = false;
+    const unwait = unlisten
+      ? undefined
+      : this.hub.waitRemote(turnId, () => {
+          dirty = true;
+          wake?.();
+        });
+    let presence: NodeJS.Timeout | undefined;
     const onAbort = () => wake?.();
     signal.addEventListener('abort', onAbort);
     let last = afterSeq;
@@ -360,7 +429,23 @@ export class TurnService implements OnModuleInit, OnApplicationShutdown {
           });
           wake = undefined;
         } else {
-          await new Promise((r) => setTimeout(r, 300));
+          if (!presence) {
+            // 소유 인스턴스에 "보는 사람이 있다"고 알린다. 안 그러면 거기서는 구독자가 없어 보여 턴을 끊는다.
+            const seen = () => void this.bus.notify('turn_ctl', `seen:${turnId}`).catch(() => undefined);
+            seen();
+            presence = setInterval(seen, Math.max(100, Math.floor(this.hub.idleAbortMs / 3)));
+          }
+          if (!dirty) {
+            let timer: NodeJS.Timeout | undefined;
+            await new Promise<void>((r) => {
+              wake = r;
+              timer = setTimeout(r, this.bus.connected ? this.pollFallbackMs : 300);
+              if (dirty || signal.aborted) r();
+            });
+            clearTimeout(timer);
+            wake = undefined;
+          }
+          dirty = false;
           for (const ev of await replay()) {
             last = ev.seq;
             yield ev;
@@ -370,6 +455,8 @@ export class TurnService implements OnModuleInit, OnApplicationShutdown {
       }
     } finally {
       unlisten?.();
+      unwait?.();
+      clearInterval(presence);
       signal.removeEventListener('abort', onAbort);
     }
   }

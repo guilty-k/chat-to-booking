@@ -25,10 +25,15 @@ export async function createTestDatabase(): Promise<{ url: string; drop: () => P
   };
 }
 
+/**
+ * 앱 하나를 띄운다. shareWith를 주면 그 앱과 같은 데이터베이스를 쓰는 두 번째 인스턴스가 된다
+ * (데이터베이스는 처음 만든 쪽이 닫을 때 지운다).
+ */
 export async function createTestApp(
   env: Record<string, string> = {},
-): Promise<{ app: INestApplication; db: DbService; close: () => Promise<void> }> {
-  const database = await createTestDatabase();
+  shareWith?: { databaseUrl: string },
+): Promise<{ app: INestApplication; db: DbService; databaseUrl: string; close: () => Promise<void> }> {
+  const database = shareWith ? { url: shareWith.databaseUrl, drop: async () => undefined } : await createTestDatabase();
   const prev: Record<string, string | undefined> = {};
   for (const [k, v] of Object.entries({ DATABASE_URL: database.url, ...env })) {
     prev[k] = process.env[k];
@@ -42,6 +47,7 @@ export async function createTestApp(
   return {
     app,
     db,
+    databaseUrl: database.url,
     close: async () => {
       await app.close();
       await database.drop();

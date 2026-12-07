@@ -26,6 +26,8 @@ interface Entry {
 @Injectable()
 export class TurnHub {
   private readonly entries = new Map<string, Entry>();
+  /** 다른 인스턴스에서 도는 턴을 이 인스턴스에서 기다리는 구독자들. */
+  private readonly remote = new Map<string, Set<() => void>>();
   readonly idleAbortMs = Number(process.env.TURN_IDLE_ABORT_MS ?? 30_000);
 
   open(turnId: string): AbortController {
@@ -63,6 +65,35 @@ export class TurnHub {
       entry.listeners.delete(fn);
       if (entry.listeners.size === 0 && this.entries.get(turnId) === entry) this.armIdle(turnId, entry);
     };
+  }
+
+  /**
+   * 다른 인스턴스에 붙은 구독자가 보낸 "아직 보고 있다" 신호. 이 인스턴스에 구독자가 없어도
+   * idle 타이머를 다시 감아서, 보는 사람이 있는 턴을 client_gone으로 끊지 않는다.
+   */
+  touch(turnId: string): void {
+    const entry = this.entries.get(turnId);
+    if (entry && entry.listeners.size === 0) this.armIdle(turnId, entry);
+  }
+
+  /** 이 프로세스에 없는 턴에 새 이벤트가 생기면 fn을 부른다. 해제 함수를 돌려준다. */
+  waitRemote(turnId: string, fn: () => void): () => void {
+    let set = this.remote.get(turnId);
+    if (!set) this.remote.set(turnId, (set = new Set()));
+    set.add(fn);
+    return () => {
+      set.delete(fn);
+      if (set.size === 0 && this.remote.get(turnId) === set) this.remote.delete(turnId);
+    };
+  }
+
+  wakeRemote(turnId: string): void {
+    const set = this.remote.get(turnId);
+    if (set) for (const fn of set) fn();
+  }
+
+  wakeAllRemote(): void {
+    for (const set of this.remote.values()) for (const fn of set) fn();
   }
 
   cancel(turnId: string, reason: AbortReason): boolean {
