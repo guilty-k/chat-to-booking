@@ -116,6 +116,9 @@ describe('턴 스트리밍', () => {
     const partial = msgs.find((m: { role: string }) => m.role === 'assistant');
     expect(partial.content.partial).toBe(true);
     expect(partial.content.text.length).toBeGreaterThan(0);
+    // 기록에 남긴 글자와 스트림에 나간 글자가 같다.
+    const whole = await readSse(`${base}/turns/${turnId}/events`, { headers: auth() });
+    expect(text(whole.events)).toBe(partial.content.text);
 
     const again = await fetch(`${base}/turns/${turnId}/cancel`, { method: 'POST', headers: auth() });
     expect(again.status).toBe(409);
@@ -153,5 +156,38 @@ describe('턴 스트리밍', () => {
     expect(r.events.filter((e) => e.event === 'attempt_failed').map((e) => e.data.next)).toEqual(['give_up']);
     const msgs = (await (await fetch(`${base}/conversations/${conv}/messages`, { headers: auth() })).json()) as any;
     expect(msgs.at(-1).content).toMatchObject({ partial: true });
+  });
+
+  it('빠르게 나오는 글자는 묶어서 저장하고, 이어 붙이면 기록된 응답과 같다', async () => {
+    const conv = await newConversation();
+    const r = await readSse(`${base}/conversations/${conv}/turns`, post({ message: '집이 너무 엉망이에요' }, auth()));
+    expect(r.events.at(-1)!.event).toBe('turn_completed');
+    const msgs = (await (await fetch(`${base}/conversations/${conv}/messages`, { headers: auth() })).json()) as any[];
+    const recorded = msgs.filter((m) => m.role === 'assistant').map((m) => m.content.text).join('');
+    expect(text(r.events)).toBe(recorded);
+    // 조각은 6글자씩, 간격 5ms, 창 40ms다. text_delta 행은 조각 수(글자 수/6)의 절반보다 적어야 한다.
+    const deltas = r.events.filter((e) => e.event === 'text_delta');
+    expect(deltas.length).toBeGreaterThan(0);
+    expect(deltas.length).toBeLessThan(recorded.length / 12);
+    // 글자 묶음이 tool_call보다 뒤로 밀리지 않는다: tool_call 앞의 글자는 tool_call보다 seq가 작다.
+    const firstTool = r.events.findIndex((e) => e.event === 'tool_call');
+    const before = text(r.events.slice(0, firstTool));
+    expect(recorded.startsWith(before)).toBe(true);
+  });
+
+  it('모델이 글자를 내다 멈춰도 이미 받은 글자는 창이 지나면 나간다', async () => {
+    const conv = await newConversation();
+    const t0 = Date.now();
+    const cut = await readSse(
+      `${base}/conversations/${conv}/turns`,
+      post({ message: '[[stall]] 중간에 멈추는 응답' }, auth()),
+      (ev) => ev.event === 'text_delta',
+    );
+    // 멈춘 모델의 다음 이벤트(60초 뒤)를 기다리지 않고 나와야 한다.
+    expect(Date.now() - t0).toBeLessThan(2000);
+    expect(text(cut.events).length).toBeGreaterThan(0);
+    const turnId = cut.headers.get('x-turn-id')!;
+    await fetch(`${base}/turns/${turnId}/cancel`, { method: 'POST', headers: auth() });
+    await settle(turnId);
   });
 });

@@ -41,6 +41,7 @@ export class TurnService implements OnModuleInit, BeforeApplicationShutdown {
   private readonly heartbeatMs = Number(process.env.TURN_HEARTBEAT_MS ?? 5000);
   private readonly leaseTtlMs = Number(process.env.TURN_LEASE_TTL_MS ?? 20_000);
   private readonly reapIntervalMs = Number(process.env.TURN_REAP_INTERVAL_MS ?? 5000);
+  private readonly textFlushMs = Number(process.env.TEXT_FLUSH_MS ?? 40);
   private readonly pollFallbackMs = Number(process.env.TURN_POLL_FALLBACK_MS ?? 2000);
   private timers: NodeJS.Timeout[] = [];
 
@@ -275,6 +276,39 @@ export class TurnService implements OnModuleInit, BeforeApplicationShutdown {
       else this.log.warn(`turn ${turnId}: 이미 닫힌 턴이라 ${status} 기록을 건너뜁니다.`);
     };
 
+    /**
+     * text_delta 묶어 쓰기. 토큰마다 한 행을 쓰면 DB 쓰기 횟수가 처리량의 한계가 된다(docs/load-test.md).
+     * - 글자는 buf에 쌓고, 첫 글자가 들어온 뒤 textFlushMs가 지나면 한 행으로 쓴다.
+     * - 쓰기는 한 줄로 세운다(chain). 앞선 쓰기가 끝나지 않았으면 그동안 쌓인 글자가 다음 한 번에 나간다.
+     * - 타이머로 내보내므로 모델이 멈춰도 이미 받은 글자는 창 안에 나간다.
+     * - 쓰기가 실패하면 다음 글자를 받을 때나 다음 flush()에서 예외로 드러난다.
+     */
+    let buf = '';
+    let flushTimer: NodeJS.Timeout | undefined;
+    let chain: Promise<void> = Promise.resolve();
+    let writeError: unknown;
+    const flush = (): Promise<void> => {
+      clearTimeout(flushTimer);
+      flushTimer = undefined;
+      chain = chain.then(async () => {
+        if (!buf) return;
+        const text = buf;
+        buf = '';
+        await emit('text_delta', { text });
+      });
+      chain.catch((err) => {
+        writeError = err;
+      });
+      return chain;
+    };
+    const pushText = async (text: string) => {
+      // 앞선 쓰기가 실패했으면(예: 임대를 잃음) 모델 출력을 더 받지 않고 바로 멈춘다.
+      if (writeError) throw writeError;
+      buf += text;
+      if (this.textFlushMs <= 0) return flush();
+      flushTimer ??= setTimeout(() => void flush(), this.textFlushMs);
+    };
+
     await emit('turn_started', {});
     let partialText = '';
     let provider: string | undefined;
@@ -292,8 +326,12 @@ export class TurnService implements OnModuleInit, BeforeApplicationShutdown {
         }, provider)) {
           if (ev.type === 'text') {
             partialText += ev.text;
-            await emit('text_delta', { text: ev.text });
-          } else if (ev.type === 'tool_call') {
+            await pushText(ev.text);
+            continue;
+          }
+          // 글자가 아닌 이벤트는 쌓인 글자를 먼저 내보낸 뒤에 쓴다. 순서가 바뀌지 않는다.
+          await flush();
+          if (ev.type === 'tool_call') {
             toolCalls.push(ev.call);
             await emit('tool_call', { ...ev.call });
           } else if (ev.type === 'provider') {
@@ -306,6 +344,7 @@ export class TurnService implements OnModuleInit, BeforeApplicationShutdown {
           }
         }
 
+        await flush();
         await this.appendMessage(conversationId, turnId, 'assistant', { text: partialText, toolCalls });
         partialText = '';
         if (toolCalls.length === 0) break;
@@ -330,6 +369,8 @@ export class TurnService implements OnModuleInit, BeforeApplicationShutdown {
       }
       await end('completed', null, null);
     } catch (err) {
+      // 끊긴 응답도 받은 글자는 스트림에 내보내, partial 기록과 스트림이 같은 글자를 갖게 한다.
+      await flush().catch(() => undefined);
       if (signal.aborted) {
         const reason = String(signal.reason as AbortReason);
         await end('cancelled', reason, null, partialText);
