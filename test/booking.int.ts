@@ -2,7 +2,7 @@ import { BookingService } from '../src/booking/booking.service';
 import { ToolRegistry } from '../src/tools/tool-registry';
 import { TurnService } from '../src/turns/turn.service';
 import { createTestApp } from './helpers';
-import { post, readSse, SseEvent, text } from './sse-client';
+import { post, readSse, SseEvent, text, tokenStore } from './sse-client';
 
 describe('대화 → 예약 홀드 → 고객 확정', () => {
   let ctx: Awaited<ReturnType<typeof createTestApp>>;
@@ -22,10 +22,11 @@ describe('대화 → 예약 홀드 → 고객 확정', () => {
   });
 
   const json = async (res: Response) => (await res.json()) as any;
-  const newConversation = async () =>
-    (await json(await fetch(`${base}/conversations`, { method: 'POST' }))).id as string;
+  const store = tokenStore();
+  const auth = store.auth;
+  const newConversation = () => store.create(base);
   const send = (conv: string, message: string) =>
-    readSse(`${base}/conversations/${conv}/turns`, post({ message }));
+    readSse(`${base}/conversations/${conv}/turns`, post({ message }, auth(conv)));
   const ofType = (events: SseEvent[], t: string) => events.filter((e) => e.event === t);
 
   async function holdOnce(conv: string): Promise<SseEvent> {
@@ -45,7 +46,7 @@ describe('대화 → 예약 홀드 → 고객 확정', () => {
 
     const hold = await holdOnce(conv);
     expect(hold.data).toMatchObject({ status: 'succeeded', result: { status: 'held' } });
-    const booking = await json(await fetch(`${base}/bookings/${hold.data.result.bookingId}`));
+    const booking = await json(await fetch(`${base}/bookings/${hold.data.result.bookingId}`, { headers: auth() }));
     expect(booking).toMatchObject({ status: 'held', address: '종로구 율곡로 6' });
   });
 
@@ -53,8 +54,8 @@ describe('대화 → 예약 홀드 → 고객 확정', () => {
     const conv = await newConversation();
     const hold = await holdOnce(conv);
     const id = hold.data.result.bookingId;
-    const a = await fetch(`${base}/bookings/${id}/confirm`, { method: 'POST' });
-    const b = await fetch(`${base}/bookings/${id}/confirm`, { method: 'POST' });
+    const a = await fetch(`${base}/bookings/${id}/confirm`, { method: 'POST', headers: auth() });
+    const b = await fetch(`${base}/bookings/${id}/confirm`, { method: 'POST', headers: auth() });
     expect(a.status).toBe(200);
     expect(b.status).toBe(200);
     expect((await json(a)).confirmed_at).toBe((await json(b)).confirmed_at);
@@ -139,7 +140,7 @@ describe('대화 → 예약 홀드 → 고객 확정', () => {
     const slotId = (await bookings.get(h1.data.result.bookingId)).slot_id;
     const before = (await ctx.db.query<{ reserved: number }>('SELECT reserved FROM slots WHERE id = $1', [slotId]))[0].reserved;
 
-    const res = await fetch(`${base}/bookings/${h1.data.result.bookingId}/confirm`, { method: 'POST' });
+    const res = await fetch(`${base}/bookings/${h1.data.result.bookingId}/confirm`, { method: 'POST', headers: auth(conv) });
     expect(res.status).toBe(409);
     expect(await bookings.expireHolds()).toBe(1);
     expect((await bookings.get(h2.data.result.bookingId)).status).toBe('expired');

@@ -13,20 +13,28 @@ import {
 } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import type { Request, Response } from 'express';
+import { AccessService } from '../auth/access.service';
 import { parseLastEventId, pipeSse } from './sse';
 import { TurnService } from './turn.service';
 
 @Controller()
 export class TurnsController {
-  constructor(private readonly turns: TurnService) {}
+  constructor(
+    private readonly turns: TurnService,
+    private readonly access: AccessService,
+  ) {}
 
+  /** 토큰은 이 응답에서만 볼 수 있다. 이후 모든 요청에 Authorization: Bearer로 보낸다. */
   @Post('conversations')
-  createConversation() {
-    return this.turns.createConversation();
+  async createConversation() {
+    const { token, hash } = this.access.issue();
+    const { id } = await this.turns.createConversation(hash);
+    return { id, token };
   }
 
   @Get('conversations/:id/messages')
-  messages(@Param('id', ParseUUIDPipe) id: string) {
+  async messages(@Param('id', ParseUUIDPipe) id: string, @Req() req: Request) {
+    await this.access.conversation(req, id);
     return this.turns.listMessages(id);
   }
 
@@ -41,6 +49,7 @@ export class TurnsController {
     @Req() req: Request,
     @Res() res: Response,
   ): Promise<void> {
+    await this.access.conversation(req, id);
     const message = typeof body?.message === 'string' ? body.message.trim() : '';
     if (!message || message.length > 2000) {
       throw new BadRequestException('message는 1~2000자 문자열이어야 합니다.');
@@ -56,7 +65,8 @@ export class TurnsController {
   }
 
   @Get('turns/:id')
-  getTurn(@Param('id', ParseUUIDPipe) id: string) {
+  async getTurn(@Param('id', ParseUUIDPipe) id: string, @Req() req: Request) {
+    await this.access.turn(req, id);
     return this.turns.getTurn(id);
   }
 
@@ -68,14 +78,15 @@ export class TurnsController {
     @Res() res: Response,
   ): Promise<void> {
     const after = parseLastEventId(req);
-    await this.turns.getTurn(id);
+    await this.access.turn(req, id);
     await pipeSse(req, res, (signal) => this.turns.events(id, after, signal));
   }
 
   /** 모델 호출만 멈춘다. 이미 시작한 tool 실행은 끝까지 하고 기록한다. */
   @Post('turns/:id/cancel')
   @HttpCode(202)
-  async cancel(@Param('id', ParseUUIDPipe) id: string) {
+  async cancel(@Param('id', ParseUUIDPipe) id: string, @Req() req: Request) {
+    await this.access.turn(req, id);
     const turn = await this.turns.getTurn(id);
     if (turn.status !== 'running' || !this.turns.cancel(id)) {
       throw new ConflictException({ code: 'not_running', status: turn.status });
