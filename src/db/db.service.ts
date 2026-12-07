@@ -1,10 +1,10 @@
-import { Injectable, OnModuleDestroy } from '@nestjs/common';
+import { Injectable, OnApplicationShutdown } from '@nestjs/common';
 import { Pool, PoolClient, QueryResultRow } from 'pg';
 
 export type Queryable = Pick<PoolClient, 'query'>;
 
 @Injectable()
-export class DbService implements OnModuleDestroy {
+export class DbService implements OnApplicationShutdown {
   readonly pool: Pool;
   readonly connectionString =
     process.env.DATABASE_URL ?? 'postgres://app:app@localhost:55432/chat_to_booking';
@@ -37,7 +37,8 @@ export class DbService implements OnModuleDestroy {
     }
   }
 
-  async onModuleDestroy(): Promise<void> {
+  /** 풀은 마지막 단계에서 닫는다. 그 전 단계(beforeApplicationShutdown)에서 도는 턴이 종료 기록을 쓴다. */
+  async onApplicationShutdown(): Promise<void> {
     await this.pool.end();
   }
 }
