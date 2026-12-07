@@ -164,4 +164,27 @@ describe('인스턴스 두 개', () => {
     expect(ids).toEqual(ids.map((_, i) => i + 2));
     expect(rest.events.at(-1)!.event).toMatch(/^turn_(completed|cancelled)$/);
   });
+
+  it('도는 턴이 있는 인스턴스를 정상 종료하면 cancelled(shutdown)과 본 만큼의 기록을 남기고 닫는다', async () => {
+    const c = await createTestApp({ FAKE_LLM_TOKEN_DELAY_MS: '5' }, { databaseUrl: a.databaseUrl });
+    await c.app.listen(0);
+    const baseC = (await c.app.getUrl()).replace('[::1]', 'localhost');
+    const conv = await store.create(baseC);
+    const cut = await readSse(
+      `${baseC}/conversations/${conv}/turns`,
+      post({ message: '[[slow]] 종료 중에 도는 응답' }, auth(conv)),
+      (_ev, all) => all.filter((e) => e.event === 'text_delta').length === 2,
+    );
+    const turnId = cut.headers.get('x-turn-id')!;
+    await c.close();
+
+    // 임대 회수를 기다리지 않고도 이미 닫혀 있어야 한다.
+    const turn = (await (await fetch(`${baseA}/turns/${turnId}`, { headers: auth(conv) })).json()) as any;
+    expect(turn).toMatchObject({ status: 'cancelled', error_code: 'shutdown' });
+    const msgs = (await (await fetch(`${baseA}/conversations/${conv}/messages`, { headers: auth(conv) })).json()) as any[];
+    expect(msgs.at(-1).content).toMatchObject({ partial: true });
+    // 같은 대화에서 다른 인스턴스로 바로 새 턴을 시작할 수 있다.
+    const next = await readSse(`${baseA}/conversations/${conv}/turns`, post({ message: '안녕하세요' }, auth(conv)));
+    expect(next.events.at(-1)!.event).toBe('turn_completed');
+  });
 });

@@ -3,7 +3,7 @@ import {
   Injectable,
   Logger,
   NotFoundException,
-  OnApplicationShutdown,
+  BeforeApplicationShutdown,
   OnModuleInit,
 } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
@@ -32,7 +32,7 @@ export interface TurnRow {
 }
 
 @Injectable()
-export class TurnService implements OnModuleInit, OnApplicationShutdown {
+export class TurnService implements OnModuleInit, BeforeApplicationShutdown {
   private readonly log = new Logger(TurnService.name);
   /** 테스트에서 백그라운드 실행이 끝나기를 기다리려고 둔다. */
   readonly running = new Map<string, Promise<void>>();
@@ -80,9 +80,21 @@ export class TurnService implements OnModuleInit, OnApplicationShutdown {
     every(this.reapIntervalMs, 'reap', () => this.reapStale());
   }
 
-  onApplicationShutdown(): void {
+  /**
+   * 종료 신호를 받으면 도는 턴의 모델 호출을 멈추고, 종료 기록(cancelled(shutdown)과 본 만큼의 partial)을
+   * 다 쓸 때까지 기다린다. DB 풀은 이 다음 단계(onApplicationShutdown)에서 닫힌다.
+   * 기다림에는 상한을 둔다. 넘기면 남은 턴은 임대 회수가 닫는다.
+   */
+  async beforeApplicationShutdown(): Promise<void> {
     for (const t of this.timers) clearInterval(t);
     this.hub.cancelAll('shutdown');
+    const all = Promise.allSettled([...this.running.values()]);
+    let timer: NodeJS.Timeout | undefined;
+    const limit = new Promise<void>((r) => {
+      timer = setTimeout(r, Number(process.env.SHUTDOWN_DRAIN_MS ?? 5000));
+    });
+    await Promise.race([all, limit]);
+    clearTimeout(timer);
   }
 
   /** 이 인스턴스가 돌리는 턴의 임대를 갱신한다. */

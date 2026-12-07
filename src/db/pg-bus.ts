@@ -1,4 +1,4 @@
-import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { Injectable, Logger, OnApplicationShutdown, OnModuleInit } from '@nestjs/common';
 import { Client } from 'pg';
 import { DbService, Queryable } from './db.service';
 
@@ -15,7 +15,7 @@ const CHANNELS: BusChannel[] = ['turn_ev', 'turn_ctl'];
  *   기다리던 쪽이 DB를 한 번 다시 읽게 한다.
  */
 @Injectable()
-export class PgBus implements OnModuleInit, OnModuleDestroy {
+export class PgBus implements OnModuleInit, OnApplicationShutdown {
   private readonly log = new Logger(PgBus.name);
   private readonly handlers = new Map<BusChannel, Set<(payload: string) => void>>();
   private readonly reconnectHandlers = new Set<() => void>();
@@ -32,7 +32,7 @@ export class PgBus implements OnModuleInit, OnModuleDestroy {
     await this.connect();
   }
 
-  async onModuleDestroy(): Promise<void> {
+  async onApplicationShutdown(): Promise<void> {
     this.closed = true;
     clearTimeout(this.retryTimer);
     this.connected = false;
