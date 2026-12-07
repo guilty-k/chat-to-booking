@@ -1,6 +1,6 @@
 import { TurnService } from '../src/turns/turn.service';
 import { createTestApp } from './helpers';
-import { post, readSse, text } from './sse-client';
+import { post, readSse, text, tokenStore } from './sse-client';
 
 describe('턴 스트리밍', () => {
   let ctx: Awaited<ReturnType<typeof createTestApp>>;
@@ -22,10 +22,9 @@ describe('턴 스트리밍', () => {
     await ctx.close();
   });
 
-  async function newConversation(): Promise<string> {
-    const res = await fetch(`${base}/conversations`, { method: 'POST' });
-    return ((await res.json()) as { id: string }).id;
-  }
+  const store = tokenStore();
+  const auth = store.auth;
+  const newConversation = () => store.create(base);
 
   async function settle(turnId: string) {
     await turns.running.get(turnId);
@@ -33,7 +32,7 @@ describe('턴 스트리밍', () => {
 
   it('응답을 순서대로 스트리밍하고 종료 이벤트로 끝낸다', async () => {
     const conv = await newConversation();
-    const r = await readSse(`${base}/conversations/${conv}/turns`, post({ message: '안녕하세요' }));
+    const r = await readSse(`${base}/conversations/${conv}/turns`, post({ message: '안녕하세요' }, auth()));
     expect(r.status).toBe(200);
     const types = r.events.map((e) => e.event);
     expect(types[0]).toBe('turn_started');
@@ -42,20 +41,20 @@ describe('턴 스트리밍', () => {
     expect(text(r.events).length).toBeGreaterThan(0);
 
     const turnId = r.headers.get('x-turn-id')!;
-    const turn = (await (await fetch(`${base}/turns/${turnId}`)).json()) as any;
+    const turn = (await (await fetch(`${base}/turns/${turnId}`, { headers: auth() })).json()) as any;
     expect(turn.status).toBe('completed');
   });
 
   it('같은 Idempotency-Key로 다시 보내면 모델을 다시 부르지 않고 같은 턴을 재생한다', async () => {
     const conv = await newConversation();
     const headers = { 'idempotency-key': 'k-1' };
-    const first = await readSse(`${base}/conversations/${conv}/turns`, post({ message: '첫 질문' }, headers));
-    const second = await readSse(`${base}/conversations/${conv}/turns`, post({ message: '첫 질문' }, headers));
+    const first = await readSse(`${base}/conversations/${conv}/turns`, post({ message: '첫 질문' }, { ...headers, ...auth() }));
+    const second = await readSse(`${base}/conversations/${conv}/turns`, post({ message: '첫 질문' }, { ...headers, ...auth() }));
     expect(second.headers.get('x-turn-id')).toBe(first.headers.get('x-turn-id'));
     expect(second.headers.get('x-idempotent-replay')).toBe('true');
     expect(second.events).toEqual(first.events);
 
-    const msgs = (await (await fetch(`${base}/conversations/${conv}/messages`)).json()) as any;
+    const msgs = (await (await fetch(`${base}/conversations/${conv}/messages`, { headers: auth() })).json()) as any;
     expect(msgs.filter((m: { role: string }) => m.role === 'user')).toHaveLength(1);
   });
 
@@ -63,12 +62,12 @@ describe('턴 스트리밍', () => {
     const conv = await newConversation();
     const cut = await readSse(
       `${base}/conversations/${conv}/turns`,
-      post({ message: '[[slow]] 긴 응답을 주세요' }),
+      post({ message: '[[slow]] 긴 응답을 주세요' }, auth()),
       (ev) => ev.id === 3,
     );
     const turnId = cut.headers.get('x-turn-id')!;
     const rest = await readSse(`${base}/turns/${turnId}/events`, {
-      headers: { 'last-event-id': '3' },
+      headers: { 'last-event-id': '3', ...auth() },
     });
     const ids = [...cut.events, ...rest.events].map((e) => e.id);
     expect(ids).toEqual(ids.map((_, i) => i + 1));
@@ -79,12 +78,12 @@ describe('턴 스트리밍', () => {
     const conv = await newConversation();
     const cut = await readSse(
       `${base}/conversations/${conv}/turns`,
-      post({ message: '[[hang]] 대답이 오래 걸리는 질문' }),
+      post({ message: '[[hang]] 대답이 오래 걸리는 질문' }, auth()),
       (ev) => ev.event === 'turn_started',
     );
     const turnId = cut.headers.get('x-turn-id')!;
     await settle(turnId);
-    const turn = (await (await fetch(`${base}/turns/${turnId}`)).json()) as any;
+    const turn = (await (await fetch(`${base}/turns/${turnId}`, { headers: auth() })).json()) as any;
     expect(turn).toMatchObject({ status: 'cancelled', error_code: 'client_gone' });
   });
 
@@ -92,11 +91,11 @@ describe('턴 스트리밍', () => {
     const conv = await newConversation();
     const cut = await readSse(
       `${base}/conversations/${conv}/turns`,
-      post({ message: '[[slow]] 잠깐 끊겼다 붙기' }),
+      post({ message: '[[slow]] 잠깐 끊겼다 붙기' }, auth()),
       (ev) => ev.id === 2,
     );
     const turnId = cut.headers.get('x-turn-id')!;
-    const rest = await readSse(`${base}/turns/${turnId}/events?after=2`);
+    const rest = await readSse(`${base}/turns/${turnId}/events?after=2`, { headers: auth() });
     expect(rest.events.at(-1)!.event).toBe('turn_completed');
   });
 
@@ -104,21 +103,21 @@ describe('턴 스트리밍', () => {
     const conv = await newConversation();
     const cut = await readSse(
       `${base}/conversations/${conv}/turns`,
-      post({ message: '[[slow]] 취소할 질문' }),
+      post({ message: '[[slow]] 취소할 질문' }, auth()),
       (_ev, all) => all.filter((e) => e.event === 'text_delta').length === 2,
     );
     const turnId = cut.headers.get('x-turn-id')!;
-    const res = await fetch(`${base}/turns/${turnId}/cancel`, { method: 'POST' });
+    const res = await fetch(`${base}/turns/${turnId}/cancel`, { method: 'POST', headers: auth() });
     expect(res.status).toBe(202);
-    const rest = await readSse(`${base}/turns/${turnId}/events?after=${cut.events.at(-1)!.id}`);
+    const rest = await readSse(`${base}/turns/${turnId}/events?after=${cut.events.at(-1)!.id}`, { headers: auth() });
     expect(rest.events.at(-1)).toMatchObject({ event: 'turn_cancelled', data: { code: 'user_cancel' } });
 
-    const msgs = (await (await fetch(`${base}/conversations/${conv}/messages`)).json()) as any;
+    const msgs = (await (await fetch(`${base}/conversations/${conv}/messages`, { headers: auth() })).json()) as any;
     const partial = msgs.find((m: { role: string }) => m.role === 'assistant');
     expect(partial.content.partial).toBe(true);
     expect(partial.content.text.length).toBeGreaterThan(0);
 
-    const again = await fetch(`${base}/turns/${turnId}/cancel`, { method: 'POST' });
+    const again = await fetch(`${base}/turns/${turnId}/cancel`, { method: 'POST', headers: auth() });
     expect(again.status).toBe(409);
   });
 
@@ -126,14 +125,14 @@ describe('턴 스트리밍', () => {
     const conv = await newConversation();
     const first = await readSse(
       `${base}/conversations/${conv}/turns`,
-      post({ message: '[[slow]] 오래 걸리는 질문' }),
+      post({ message: '[[slow]] 오래 걸리는 질문' }, auth()),
       (ev) => ev.event === 'turn_started',
     );
-    const second = await readSse(`${base}/conversations/${conv}/turns`, post({ message: '또 질문' }));
+    const second = await readSse(`${base}/conversations/${conv}/turns`, post({ message: '또 질문' }, auth()));
     expect(second.status).toBe(409);
     expect(second.body.code).toBe('turn_in_progress');
     const turnId = first.headers.get('x-turn-id')!;
-    await fetch(`${base}/turns/${turnId}/cancel`, { method: 'POST' });
+    await fetch(`${base}/turns/${turnId}/cancel`, { method: 'POST', headers: auth() });
     await settle(turnId);
   });
 
@@ -144,25 +143,25 @@ describe('턴 스트리밍', () => {
       [conv],
     );
     await turns.onModuleInit();
-    const r = await readSse(`${base}/turns/${rows[0].id}/events`);
+    const r = await readSse(`${base}/turns/${rows[0].id}/events`, { headers: auth() });
     expect(r.events.at(-1)).toMatchObject({ event: 'turn_failed', data: { code: 'server_restart' } });
   });
   it('기본 공급자가 출력 전에 계속 실패하면 재시도 후 보조 공급자로 응답을 끝낸다', async () => {
     const conv = await newConversation();
-    const r = await readSse(`${base}/conversations/${conv}/turns`, post({ message: '[[fail:503]] 안녕하세요' }));
+    const r = await readSse(`${base}/conversations/${conv}/turns`, post({ message: '[[fail:503]] 안녕하세요' }, auth()));
     const failures = r.events.filter((e) => e.event === 'attempt_failed').map((e) => e.data.next);
     expect(failures).toEqual(['retry', 'fallback']);
     expect(r.events.at(-1)!.event).toBe('turn_completed');
-    const turn = (await (await fetch(`${base}/turns/${r.headers.get('x-turn-id')}`)).json()) as any;
+    const turn = (await (await fetch(`${base}/turns/${r.headers.get('x-turn-id')}`, { headers: auth() })).json()) as any;
     expect(turn.provider).toBe('fake-fallback');
   });
 
   it('출력 뒤 실패는 재시도하지 않고 failed로 닫으며 본 만큼은 partial로 남긴다', async () => {
     const conv = await newConversation();
-    const r = await readSse(`${base}/conversations/${conv}/turns`, post({ message: '[[midfail]] 안녕하세요' }));
+    const r = await readSse(`${base}/conversations/${conv}/turns`, post({ message: '[[midfail]] 안녕하세요' }, auth()));
     expect(r.events.at(-1)).toMatchObject({ event: 'turn_failed', data: { code: 'unavailable' } });
     expect(r.events.filter((e) => e.event === 'attempt_failed').map((e) => e.data.next)).toEqual(['give_up']);
-    const msgs = (await (await fetch(`${base}/conversations/${conv}/messages`)).json()) as any;
+    const msgs = (await (await fetch(`${base}/conversations/${conv}/messages`, { headers: auth() })).json()) as any;
     expect(msgs.at(-1).content).toMatchObject({ partial: true });
   });
 });

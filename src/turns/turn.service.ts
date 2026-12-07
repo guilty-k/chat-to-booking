@@ -60,9 +60,10 @@ export class TurnService implements OnModuleInit, OnApplicationShutdown {
     this.hub.cancelAll('shutdown');
   }
 
-  async createConversation(): Promise<{ id: string }> {
+  async createConversation(tokenHash: Buffer): Promise<{ id: string }> {
     const rows = await this.db.query<{ id: string }>(
-      'INSERT INTO conversations DEFAULT VALUES RETURNING id',
+      'INSERT INTO conversations (token_hash) VALUES ($1) RETURNING id',
+      [tokenHash],
     );
     return rows[0];
   }

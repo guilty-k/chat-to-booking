@@ -135,7 +135,10 @@ function setRunning(on) {
 
 async function newConversation() {
   const res = await fetch('/conversations', { method: 'POST' });
-  state.conv = (await res.json()).id;
+  const body = await res.json();
+  state.conv = body.id;
+  // 토큰은 이 응답에서만 받는다. 데모라서 메모리에만 두고, 새로 고치면 대화도 새로 시작한다.
+  state.token = body.token;
   $('chat').innerHTML = ''; $('events').innerHTML = '';
   add('note', '새 대화 ' + state.conv.slice(0, 8));
 }
@@ -172,6 +175,8 @@ function handle(ev) {
   }
 }
 
+const auth = () => ({ authorization: 'Bearer ' + state.token });
+
 async function consume(res) {
   const reader = res.body.getReader();
   const dec = new TextDecoder();
@@ -198,7 +203,7 @@ async function stream(url, init) {
   state.abort = new AbortController();
   setRunning(true);
   try {
-    const res = await fetch(url, { ...init, signal: state.abort.signal });
+    const res = await fetch(url, { ...init, headers: { ...(init && init.headers), ...auth() }, signal: state.abort.signal });
     if (!res.ok) {
       const body = await res.json().catch(() => ({}));
       add('note err', '요청 실패 ' + res.status + ' ' + (body.message || body.code || ''));
@@ -240,7 +245,7 @@ $('btn-resume').onclick = async () => {
   await stream('/turns/' + state.turnId + '/events', { headers: { 'last-event-id': String(state.lastSeq) } });
 };
 $('btn-cancel').onclick = async () => {
-  const res = await fetch('/turns/' + state.turnId + '/cancel', { method: 'POST' });
+  const res = await fetch('/turns/' + state.turnId + '/cancel', { method: 'POST', headers: auth() });
   if (res.status !== 202) add('note err', '취소할 수 없는 상태입니다');
   if (!state.abort) $('btn-resume').click();
 };
@@ -261,7 +266,7 @@ function holdCard(r) {
     if (!s) clearInterval(tick);
   }, 500);
   const act = async (path) => {
-    const res = await fetch('/bookings/' + r.bookingId + '/' + path, { method: 'POST' });
+    const res = await fetch('/bookings/' + r.bookingId + '/' + path, { method: 'POST', headers: auth() });
     const body = await res.json();
     const status = res.ok ? body.status : body.status || 'error';
     st.className = 'st status-' + status;

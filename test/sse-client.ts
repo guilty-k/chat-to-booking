@@ -87,3 +87,23 @@ export function post(body: unknown, headers: Record<string, string> = {}): Reque
     body: JSON.stringify(body),
   };
 }
+
+/**
+ * 테스트용 대화 토큰 보관함. auth()는 가장 최근에 만든 대화의 토큰을, auth(conv)는 그 대화의 토큰을 헤더로 돌려준다.
+ */
+export function tokenStore() {
+  const tokens = new Map<string, string>();
+  let last = '';
+  return {
+    async create(base: string): Promise<string> {
+      const res = await fetch(`${base}/conversations`, { method: 'POST' });
+      const { id, token } = (await res.json()) as { id: string; token: string };
+      tokens.set(id, token);
+      last = token;
+      return id;
+    },
+    auth(conv?: string): Record<string, string> {
+      return { authorization: `Bearer ${conv ? tokens.get(conv) : last}` };
+    },
+  };
+}
