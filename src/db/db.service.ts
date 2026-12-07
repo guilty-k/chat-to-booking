@@ -6,11 +6,12 @@ export type Queryable = Pick<PoolClient, 'query'>;
 @Injectable()
 export class DbService implements OnModuleDestroy {
   readonly pool: Pool;
+  readonly connectionString =
+    process.env.DATABASE_URL ?? 'postgres://app:app@localhost:55432/chat_to_booking';
 
   constructor() {
     this.pool = new Pool({
-      connectionString:
-        process.env.DATABASE_URL ?? 'postgres://app:app@localhost:55432/chat_to_booking',
+      connectionString: this.connectionString,
       max: Number(process.env.DB_POOL_MAX ?? 10),
     });
   }
