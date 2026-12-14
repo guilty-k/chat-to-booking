@@ -1,3 +1,4 @@
+import { RateLimitService } from "./auth/rate-limit.service";
 import { AccessLogMiddleware } from './observability/access-log.middleware';
 import { NoticesController } from './outbox/notices.controller';
 import { MiddlewareConsumer, Module, NestModule } from "@nestjs/common";
@@ -30,6 +31,7 @@ import { TurnsController } from "./turns/turns.controller";
   providers: [
     MetricsService,
     AccessService,
+    RateLimitService,
     TurnHub,
     TurnService,
     ToolRegistry,

@@ -35,7 +35,9 @@ export async function createTestApp(
 ): Promise<{ app: INestApplication; db: DbService; databaseUrl: string; close: () => Promise<void> }> {
   const database = shareWith ? { url: shareWith.databaseUrl, drop: async () => undefined } : await createTestDatabase();
   const prev: Record<string, string | undefined> = {};
-  for (const [k, v] of Object.entries({ DATABASE_URL: database.url, ...env })) {
+  // 요청 한도는 기본으로 끈다(테스트는 한 IP에서 대화를 많이 만든다). 한도 테스트만 켠다.
+  const rateOff = { RATE_TURNS_PER_CONVERSATION: '0', RATE_TURNS_PER_IP: '0', RATE_CONVERSATIONS_PER_IP: '0' };
+  for (const [k, v] of Object.entries({ DATABASE_URL: database.url, ...rateOff, ...env })) {
     prev[k] = process.env[k];
     process.env[k] = v;
   }
