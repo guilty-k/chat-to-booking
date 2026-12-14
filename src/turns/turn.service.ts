@@ -313,14 +313,16 @@ export class TurnService implements OnModuleInit, BeforeApplicationShutdown {
     let partialText = '';
     let provider: string | undefined;
     try {
+      // 한 대화에는 도는 턴이 하나뿐이라(turns_one_running_per_conversation) 턴이 도는 동안 기록을 바꾸는 쪽은 이 턴뿐이다.
+      // 그래서 기록은 처음 한 번만 읽고, 이 턴이 쓰는 메시지는 쓰는 자리에서 메모리 기록에도 붙인다.
+      const history = await this.loadHistory(conversationId);
       for (let step = 0; step < MAX_MODEL_STEPS; step++) {
-        const history = await this.loadHistory(conversationId);
         partialText = '';
         const toolCalls: ToolCall[] = [];
 
         for await (const ev of this.model.stream({
           system: SYSTEM_PROMPT,
-          messages: history,
+          messages: [...history],
           tools: this.tools.specs(),
           signal,
         }, provider)) {
@@ -345,18 +347,20 @@ export class TurnService implements OnModuleInit, BeforeApplicationShutdown {
         }
 
         await flush();
-        await this.appendMessage(conversationId, turnId, 'assistant', { text: partialText, toolCalls });
+        history.push(await this.appendMessage(conversationId, turnId, 'assistant', { text: partialText, toolCalls }));
         partialText = '';
         if (toolCalls.length === 0) break;
 
         // tool 실행에는 취소 신호를 넘기지 않는다. 시작한 tool은 끝까지 실행하고 결과를 남긴다.
         for (const call of toolCalls) {
           const outcome = await this.tools.execute(call, { conversationId, turnId });
-          await this.appendMessage(conversationId, turnId, 'tool', {
-            toolCallId: call.id,
-            name: call.name,
-            result: outcome.result,
-          });
+          history.push(
+            await this.appendMessage(conversationId, turnId, 'tool', {
+              toolCallId: call.id,
+              name: call.name,
+              result: outcome.result,
+            }),
+          );
           await emit('tool_result', {
             id: call.id,
             name: call.name,
@@ -390,11 +394,14 @@ export class TurnService implements OnModuleInit, BeforeApplicationShutdown {
     role: 'assistant' | 'tool',
     content: Record<string, unknown>,
     client: Queryable = this.db.pool,
-  ): Promise<void> {
+  ): Promise<LlmMessage> {
+    // 메모리 기록이 DB에서 다시 읽은 기록과 같도록 JSONB가 돌려줄 모양(undefined 제거, Date→문자열)으로 맞춘다.
+    const stored = JSON.parse(JSON.stringify(content)) as Record<string, any>;
     await client.query(
       'INSERT INTO messages (conversation_id, turn_id, role, content) VALUES ($1, $2, $3, $4)',
-      [conversationId, turnId, role, content],
+      [conversationId, turnId, role, stored],
     );
+    return toLlmMessage(role, stored);
   }
 
   private async loadHistory(conversationId: string): Promise<LlmMessage[]> {
@@ -402,12 +409,7 @@ export class TurnService implements OnModuleInit, BeforeApplicationShutdown {
       'SELECT role, content FROM messages WHERE conversation_id = $1 ORDER BY id',
       [conversationId],
     );
-    return rows.map((r): LlmMessage => {
-      if (r.role === 'user') return { role: 'user', text: r.content.text };
-      if (r.role === 'assistant')
-        return { role: 'assistant', text: r.content.text ?? '', toolCalls: r.content.toolCalls ?? [] };
-      return { role: 'tool', toolCallId: r.content.toolCallId, name: r.content.name, result: r.content.result };
-    });
+    return rows.map((r) => toLlmMessage(r.role, r.content));
   }
 
   // ---------------------------------------------------------------- 구독
@@ -513,4 +515,11 @@ export class TurnService implements OnModuleInit, BeforeApplicationShutdown {
       signal.removeEventListener('abort', onAbort);
     }
   }
+}
+
+/** messages 행(role, content)을 모델에 넘기는 메시지로 바꾼다. DB에서 읽을 때와 이 턴이 쓸 때 같은 변환을 쓴다. */
+export function toLlmMessage(role: string, content: Record<string, any>): LlmMessage {
+  if (role === 'user') return { role: 'user', text: content.text };
+  if (role === 'assistant') return { role: 'assistant', text: content.text ?? '', toolCalls: content.toolCalls ?? [] };
+  return { role: 'tool', toolCallId: content.toolCallId, name: content.name, result: content.result };
 }
