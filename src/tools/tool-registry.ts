@@ -1,7 +1,8 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
 import { PoolClient } from 'pg';
 import { DbService } from '../db/db.service';
 import { ToolCall, ToolSpec } from '../llm/types';
+import { MetricsService } from '../observability/metrics.service';
 
 export interface ToolContext {
   conversationId: string;
@@ -36,8 +37,12 @@ export class ToolInputError extends Error {}
 @Injectable()
 export class ToolRegistry {
   protected readonly tools = new Map<string, Tool>();
+  private readonly log = new Logger(ToolRegistry.name);
 
-  constructor(private readonly db: DbService) {}
+  constructor(
+    private readonly db: DbService,
+    @Optional() private readonly metrics?: MetricsService,
+  ) {}
 
   register(tool: Tool): void {
     this.tools.set(tool.spec.name, tool);
@@ -47,7 +52,29 @@ export class ToolRegistry {
     return [...this.tools.values()].map((t) => t.spec);
   }
 
+  /** 실행하고, 커밋된 뒤에 지표와 한 줄 로그를 남긴다(롤백된 실행은 세지 않는다). */
   async execute(call: ToolCall, ctx: ToolContext): Promise<ToolOutcome> {
+    const started = Date.now();
+    const outcome = await this.executeInTx(call, ctx);
+    const durationMs = Date.now() - started;
+    this.metrics?.toolExecutions.inc({ tool: call.name, status: outcome.status, replayed: String(outcome.replayed) });
+    this.metrics?.toolDuration.observe({ tool: call.name }, durationMs / 1000);
+    const error = (outcome.result as { error?: unknown } | null)?.error;
+    this.log.log({
+      event: 'tool_executed',
+      tool: call.name,
+      toolCallId: call.id,
+      turnId: ctx.turnId,
+      conversationId: ctx.conversationId,
+      status: outcome.status,
+      replayed: outcome.replayed,
+      durationMs,
+      ...(error ? { error } : {}),
+    });
+    return outcome;
+  }
+
+  private async executeInTx(call: ToolCall, ctx: ToolContext): Promise<ToolOutcome> {
     return this.db.tx(async (c) => {
       // 같은 키로 동시에 들어오면 뒤쪽 INSERT는 앞 트랜잭션이 끝날 때까지 기다린 뒤 충돌로 끝난다.
       const inserted = await c.query(

@@ -7,6 +7,7 @@ import {
   OnModuleInit,
 } from '@nestjs/common';
 import { DbService } from '../db/db.service';
+import { MetricsService } from '../observability/metrics.service';
 
 export interface BookingRow {
   id: string;
@@ -31,13 +32,16 @@ export class BookingService implements OnModuleInit, OnApplicationShutdown {
   private readonly log = new Logger(BookingService.name);
   private timer?: NodeJS.Timeout;
 
-  constructor(private readonly db: DbService) {}
+  constructor(
+    private readonly db: DbService,
+    private readonly metrics: MetricsService,
+  ) {}
 
   onModuleInit(): void {
     const every = Number(process.env.HOLD_SWEEP_INTERVAL_MS ?? 5000);
     if (every > 0) {
       this.timer = setInterval(() => {
-        this.expireHolds().catch((err) => this.log.warn(`sweep failed: ${err}`));
+        this.expireHolds().catch((err) => this.log.warn({ event: 'hold_sweep_failed', error: String(err) }));
       }, every);
       this.timer.unref();
     }
@@ -90,6 +94,8 @@ export class BookingService implements OnModuleInit, OnApplicationShutdown {
       }
       return { rejected: b.status };
     });
+    const result = 'notFound' in outcome ? 'not_found' : 'rejected' in outcome ? `rejected_${outcome.rejected}` : 'confirmed';
+    this.metrics.bookingActions.inc({ action: 'confirm', result });
     if ('notFound' in outcome) throw new NotFoundException('booking not found');
     if ('rejected' in outcome) {
       throw new ConflictException({ code: 'hold_expired_or_closed', status: outcome.rejected });
@@ -98,11 +104,20 @@ export class BookingService implements OnModuleInit, OnApplicationShutdown {
   }
 
   async cancel(id: string): Promise<BookingRow> {
+    const before = await this.cancelInTx(id).catch((err) => {
+      if (err instanceof NotFoundException) this.metrics.bookingActions.inc({ action: 'cancel', result: 'not_found' });
+      throw err;
+    });
+    this.metrics.bookingActions.inc({ action: 'cancel', result: before.wasOpen ? 'cancelled' : `already_${before.row.status}` });
+    return before.row;
+  }
+
+  private async cancelInTx(id: string): Promise<{ row: BookingRow; wasOpen: boolean }> {
     return this.db.tx(async (c) => {
       const rows = await c.query<BookingRow>('SELECT * FROM bookings WHERE id = $1 FOR UPDATE', [id]);
       const b = rows.rows[0];
       if (!b) throw new NotFoundException('booking not found');
-      if (b.status === 'cancelled' || b.status === 'expired') return b;
+      if (b.status === 'cancelled' || b.status === 'expired') return { row: b, wasOpen: false };
       // 원래 예약을 취소하면 진행 중인 변경 홀드도 같이 취소한다. 남겨 두면 나중에 그 홀드를 확정할 때 취소한 예약이 되살아난 것처럼 보인다.
       const pending = await c.query<{ id: string; slot_id: string }>(
         `SELECT id, slot_id FROM bookings WHERE replaces_booking_id = $1 AND status = 'held' FOR UPDATE`,
@@ -115,7 +130,7 @@ export class BookingService implements OnModuleInit, OnApplicationShutdown {
         `UPDATE bookings SET status = 'cancelled' WHERE id = $1 RETURNING *`,
         [id],
       );
-      return u.rows[0];
+      return { row: u.rows[0], wasOpen: true };
     });
   }
 
@@ -142,6 +157,11 @@ export class BookingService implements OnModuleInit, OnApplicationShutdown {
        SELECT COALESCE(sum(n), 0)::int AS n FROM s`,
       [limit],
     );
-    return rows[0].n;
+    const n = rows[0].n;
+    if (n > 0) {
+      this.metrics.bookingActions.inc({ action: 'expire', result: 'expired' }, n);
+      this.log.log({ event: 'holds_expired', count: n });
+    }
+    return n;
   }
 }
