@@ -14,6 +14,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "jest --selectProjects unit --passWithNoTests",
     "test:int": "jest --selectProjects int --runInBand",
+    "test:chaos": "jest --selectProjects int --runInBand test/kill.int.ts",
     "db:up": "docker compose up -d --wait postgres"
   },
   "dependencies": {
