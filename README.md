@@ -179,4 +179,5 @@ npm test && npm run test:int  # 단위·통합(실제 PostgreSQL)
 | prom-client | 코드 | github.com/siimon/prom-client | Apache-2.0 |
 | PostgreSQL | 소프트웨어 | postgresql.org | PostgreSQL License |
 | PostgreSQL 문서 `NOTIFY`·`LISTEN` | 문서 | postgresql.org/docs/16/sql-notify.html | 동작 근거(커밋 시 전달, 세션 단위 등록)로 참고 |
+| Claude 문서 "Handle tool calls" | 문서 | platform.claude.com/docs/en/agents-and-tools/tool-use/handle-tool-calls | 동작 근거(`tool_result`는 `tool_use` 바로 다음 메시지에, 내용의 맨 앞에)로 참고 |
 | 서비스 카탈로그·가격 | 데이터 | 데모용으로 지어낸 값 | — |
