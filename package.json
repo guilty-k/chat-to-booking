@@ -15,6 +15,7 @@
     "test": "jest --selectProjects unit --passWithNoTests",
     "test:int": "jest --selectProjects int --runInBand",
     "test:chaos": "jest --selectProjects int --runInBand test/kill.int.ts",
+    "test:e2e": "playwright test",
     "db:up": "docker compose up -d --wait postgres"
   },
   "dependencies": {
@@ -29,6 +30,7 @@
   },
   "devDependencies": {
     "@nestjs/testing": "^11.1.0",
+    "@playwright/test": "^1.66.0",
     "@types/express": "^5.0.6",
     "@types/jest": "^30.0.0",
     "@types/node": "^22.0.0",

@@ -42,7 +42,10 @@ npm ci
 npm run db:up                 # PostgreSQL 16 (localhost:55432)
 npm run dev                   # http://localhost:3000
 npm test && npm run test:int  # 단위·통합(실제 PostgreSQL)
+npm run test:e2e              # 화면 E2E(Playwright, 처음엔 npx playwright install chromium)
 ```
+
+화면 E2E(`e2e/demo.e2e.ts`)는 테스트 전용 DB와 가짜 LLM·업체로 서버를 띄우고, 실제 브라우저에서 홀드 카드 확정 → 대화로 시간 변경 → 변경 카드 확정(원래 카드가 취소로 바뀜), 연결 끊기 → 이어받기(화면에 보인 글과 저장된 응답이 같음), 현장 견적 → 알림 말풍선을 돕니다. CI에서는 브라우저 설치 때문에 별도 잡으로 돕니다. 설치된 Chrome으로 돌리려면 `PW_CHROME_PATH`에 실행 파일 경로를 줍니다.
 
 인스턴스 두 개로 돌려 보려면 터미널 두 개에서 `PORT=3000 npm run dev`와 `PORT=3001 npm run dev`를 띄웁니다. 한쪽에서 시작한 턴의 `GET /turns/:id/events`를 다른 쪽에 요청하면 이어받습니다.
 
@@ -198,6 +201,7 @@ npm test && npm run test:int  # 단위·통합(실제 PostgreSQL)
 | node-postgres (`pg`) | 코드 | github.com/brianc/node-postgres | MIT |
 | Anthropic TypeScript SDK | 코드 | github.com/anthropics/anthropic-sdk-typescript | Apache-2.0 |
 | Jest, ts-jest, supertest | 코드 | npm | MIT |
+| Playwright (`@playwright/test`) | 코드 | github.com/microsoft/playwright | Apache-2.0 |
 | prom-client | 코드 | github.com/siimon/prom-client | Apache-2.0 |
 | PostgreSQL | 소프트웨어 | postgresql.org | PostgreSQL License |
 | PostgreSQL 문서 `NOTIFY`·`LISTEN` | 문서 | postgresql.org/docs/16/sql-notify.html | 동작 근거(커밋 시 전달, 세션 단위 등록)로 참고 |
