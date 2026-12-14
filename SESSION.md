@@ -67,4 +67,5 @@ v0.1(데모)에 이어 v0.2 작업을 아래 순서로 마쳤다(마지막 항�
 - **LLM 장애 경로**(#59): 고객용 문장(`customer-message.ts`)만 이벤트·조회 API로, 원문은 DB·로그. 가짜 LLM 재시도 분류를 실제와 맞춤(400은 재시도 안 함), `[[fail-after-tool:529]]`. 429·529·hang·stall·400·fail-all·tool 뒤 전환 통합 테스트(수정 전 7개 실패).
 - **토큰 수명**(#61): 마지막 사용 30일 뒤 401 `token_expired`, `DELETE /conversations/:id/token` 폐기 → 401 `token_revoked`(맞는 토큰에만, 틀리면 404). 사용 시각 1분에 한 번 갱신. 대화 데이터는 지우지 않음(익명화는 한계로).
 - **화면 E2E**(#63): Playwright, `e2e/server.ts`가 전용 DB(`chat_to_booking_e2e`)를 새로 만들고 띄움. 홀드→확정→변경 확정, 끊기→이어받기, 알림 3개. CI는 별도 잡 `e2e`(룰셋 필수 체크는 아직 `test`만). 로컬은 `PW_CHROME_PATH`에 설치된 Chrome 경로. 이어받기를 망가뜨리면 실패하는 것 확인.
+- **마이그레이션 점검**(#65): lock·파일별 트랜잭션은 이미 있었음. `schema_migrations.checksum` 추가, 적용한 파일이 바뀌면 시작을 멈춤(예전 NULL 기록은 채움). `migrate(pool, dir)`. 테스트 5개(수정 전 3개 실패).
 - 남은 후보: 취소·변경·견적 tool을 넣은 부하 측정, 실제 모델로 알림·서비스 변경 대화 확인(비용이 들어 하지 않음).
