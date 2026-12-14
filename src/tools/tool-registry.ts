@@ -54,10 +54,18 @@ export class ToolRegistry {
     return [...this.tools.values()].map((t) => t.spec);
   }
 
-  /** 실행하고, 커밋된 뒤에 지표와 한 줄 로그를 남긴다(롤백된 실행은 세지 않는다). */
-  async execute(call: ToolCall, ctx: ToolContext): Promise<ToolOutcome> {
+  /**
+   * 실행하고, 커밋된 뒤에 지표와 한 줄 로그를 남긴다(롤백된 실행은 세지 않는다).
+   * record는 새로 실행한 경우에 같은 트랜잭션 안에서 불린다. 턴은 여기서 tool 결과 메시지를 써서,
+   * "부수 효과는 커밋됐는데 대화 기록에는 결과가 없다"는 상태가 생기지 않게 한다.
+   */
+  async execute(
+    call: ToolCall,
+    ctx: ToolContext,
+    record?: (client: PoolClient, outcome: ToolOutcome) => Promise<void>,
+  ): Promise<ToolOutcome> {
     const started = Date.now();
-    const outcome = await this.executeInTx(call, ctx);
+    const outcome = await this.executeInTx(call, ctx, record);
     const durationMs = Date.now() - started;
     this.metrics?.toolExecutions.inc({ tool: call.name, status: outcome.status, replayed: String(outcome.replayed) });
     this.metrics?.toolDuration.observe({ tool: call.name }, durationMs / 1000);
@@ -76,7 +84,11 @@ export class ToolRegistry {
     return outcome;
   }
 
-  private async executeInTx(call: ToolCall, ctx: ToolContext): Promise<ToolOutcome> {
+  private async executeInTx(
+    call: ToolCall,
+    ctx: ToolContext,
+    record?: (client: PoolClient, outcome: ToolOutcome) => Promise<void>,
+  ): Promise<ToolOutcome> {
     return this.db.tx(async (c) => {
       // 같은 키로 동시에 들어오면 뒤쪽 INSERT는 앞 트랜잭션이 끝날 때까지 기다린 뒤 충돌로 끝난다.
       const inserted = await c.query(
@@ -123,7 +135,9 @@ export class ToolRegistry {
          WHERE conversation_id = $1 AND tool_call_id = $2`,
         [ctx.conversationId, call.id, status, JSON.stringify(result)],
       );
-      return { status, result, replayed: false };
+      const outcome: ToolOutcome = { status, result, replayed: false };
+      await record?.(c, outcome);
+      return outcome;
     });
   }
 }
