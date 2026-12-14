@@ -1,3 +1,4 @@
+import { kstLabel } from './kst';
 import { Injectable, OnModuleInit } from '@nestjs/common';
 import { PoolClient } from 'pg';
 import { Tool, ToolInputError, ToolRegistry } from '../tools/tool-registry';
@@ -116,7 +117,12 @@ export class BookingTools implements OnModuleInit {
       );
       return {
         serviceId,
-        slots: rows.rows.map((r) => ({ id: r.id, startsAt: r.starts_at.toISOString(), remaining: r.remaining })),
+        slots: rows.rows.map((r) => ({
+          id: r.id,
+          startsAt: r.starts_at.toISOString(),
+          startsAtKst: kstLabel(r.starts_at),
+          remaining: r.remaining,
+        })),
       };
     },
   };
@@ -165,6 +171,7 @@ export class BookingTools implements OnModuleInit {
         status: 'held',
         bookingId: b.rows[0].id,
         startsAt: s.starts_at.toISOString(),
+        startsAtKst: kstLabel(s.starts_at),
         price: price.rows[0].base_price,
         holdSeconds,
         holdExpiresAt: b.rows[0].hold_expires_at.toISOString(),
@@ -199,6 +206,7 @@ export class BookingTools implements OnModuleInit {
           serviceId: r.service_id,
           status: r.status,
           startsAt: r.starts_at.toISOString(),
+          startsAtKst: kstLabel(r.starts_at),
           ...(r.status === 'held' ? { holdExpiresAt: r.hold_expires_at.toISOString() } : {}),
           ...(r.replaces_booking_id ? { replacesBookingId: r.replaces_booking_id } : {}),
         })),
@@ -338,7 +346,9 @@ export class BookingTools implements OnModuleInit {
         replacesBookingId: rootId,
         replacedPendingChange: prev?.id ?? null,
         startsAt: s.starts_at.toISOString(),
+        startsAtKst: kstLabel(s.starts_at),
         previousStartsAt: prevStart.rows[0].starts_at.toISOString(),
+        previousStartsAtKst: kstLabel(prevStart.rows[0].starts_at),
         price: price.rows[0].base_price,
         previousPrice: root.price,
         serviceId: s.service_id,
