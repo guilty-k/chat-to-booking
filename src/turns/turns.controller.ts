@@ -3,6 +3,7 @@ import {
   Body,
   ConflictException,
   Controller,
+  Delete,
   Get,
   HttpCode,
   Param,
@@ -33,6 +34,13 @@ export class TurnsController {
     const { token, hash } = this.access.issue();
     const { id } = await this.turns.createConversation(hash);
     return { id, token };
+  }
+
+  /** 대화 토큰을 폐기한다. 이후 그 토큰으로는 대화·턴·예약에 접근할 수 없다(401 token_revoked). */
+  @Delete('conversations/:id/token')
+  @HttpCode(204)
+  async revokeToken(@Param('id', ParseUUIDPipe) id: string, @Req() req: Request) {
+    await this.access.revoke(req, id);
   }
 
   @Get('conversations/:id/messages')
