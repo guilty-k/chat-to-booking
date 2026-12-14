@@ -7,6 +7,8 @@ import { MetricsService } from '../observability/metrics.service';
 export interface ToolContext {
   conversationId: string;
   turnId: string;
+  /** 이 tool call의 ID. 외부로 나가는 요청의 멱등성 키를 만들 때 쓴다. */
+  toolCallId?: string;
 }
 
 export interface Tool {
@@ -104,7 +106,7 @@ export class ToolRegistry {
       } else {
         await c.query('SAVEPOINT tool_run');
         try {
-          result = await tool.run(call.args ?? {}, ctx, c);
+          result = await tool.run(call.args ?? {}, { ...ctx, toolCallId: call.id }, c);
           status = 'succeeded';
           await c.query('RELEASE SAVEPOINT tool_run');
         } catch (err) {
