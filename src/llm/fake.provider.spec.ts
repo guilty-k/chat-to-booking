@@ -1,4 +1,4 @@
-import { decide, extractAddress, FakeLlmProvider, parseFaults, stripFaults } from './fake.provider';
+import { changeIntent, decide, extractAddress, FakeLlmProvider, parseFaults, stripFaults } from './fake.provider';
 import { LlmEvent, ProviderError } from './types';
 
 async function collect(it: AsyncIterable<LlmEvent>): Promise<LlmEvent[]> {
@@ -49,5 +49,21 @@ describe('FakeLlmProvider', () => {
   it('주소를 뽑는다', () => {
     expect(extractAddress('내일 10시, 종로구 율곡로 1')).toBe('종로구 율곡로 1');
     expect(extractAddress('내일 10시요')).toBe('주소 미입력');
+  });
+
+  it('취소·변경 요청을 가려낸다', () => {
+    expect(changeIntent('예약 취소해 주세요')).toEqual({ kind: 'cancel' });
+    expect(changeIntent('13시로 바꿔 주세요')).toEqual({ kind: 'change', hour: 13 });
+    expect(changeIntent('시간 변경하고 싶어요')).toEqual({ kind: 'change', hour: undefined });
+    expect(changeIntent('10시로 할게요, 종로구 율곡로 6')).toEqual({ kind: 'none' });
+  });
+
+  it('취소·변경 요청은 시간을 말해도 새 홀드가 아니라 예약 목록부터 본다', () => {
+    const tools = ['search_services', 'list_slots', 'hold_booking', 'list_bookings', 'cancel_booking', 'reschedule_booking'];
+    const msgs = [
+      { role: 'tool' as const, toolCallId: 'a', name: 'list_slots', result: { serviceId: 's', slots: [] } },
+      { role: 'user' as const, text: '13시로 바꿔 주세요' },
+    ];
+    expect(decide(msgs, tools).toolCalls[0]).toMatchObject({ name: 'list_bookings' });
   });
 });
