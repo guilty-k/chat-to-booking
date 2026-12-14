@@ -59,6 +59,18 @@ describe('턴 스트리밍', () => {
     expect(msgs.filter((m: { role: string }) => m.role === 'user')).toHaveLength(1);
   });
 
+  it('같은 Idempotency-Key에 다른 메시지가 오면 422이고, 새 턴도 재생도 하지 않는다', async () => {
+    const conv = await newConversation();
+    const headers = { 'idempotency-key': 'k-reuse' };
+    const first = await readSse(`${base}/conversations/${conv}/turns`, post({ message: '첫 질문' }, { ...headers, ...auth() }));
+    expect(first.events.at(-1)!.event).toBe('turn_completed');
+    const res = await fetch(`${base}/conversations/${conv}/turns`, post({ message: '다른 질문' }, { ...headers, ...auth() }));
+    expect(res.status).toBe(422);
+    expect(await res.json()).toMatchObject({ code: 'idempotency_key_reused' });
+    const msgs = (await (await fetch(`${base}/conversations/${conv}/messages`, { headers: auth() })).json()) as any[];
+    expect(msgs.filter((m) => m.role === 'user').map((m) => m.content.text)).toEqual(['첫 질문']);
+  });
+
   it('끊긴 스트림을 Last-Event-ID로 이어받으면 빠짐도 중복도 없다', async () => {
     const conv = await newConversation();
     const cut = await readSse(

@@ -132,10 +132,17 @@ describe('인스턴스 두 개', () => {
       '[[slow]] 멈춘 줄 알았던 소유자',
       (_ev, all) => all.filter((e) => e.event === 'text_delta').length === 2,
     );
+    // 구독자를 붙여 둔다. 없으면 TURN_IDLE_ABORT_MS(400ms) 뒤 client_gone으로 먼저 닫혀, 느린 CI에서 회수할 턴이 없어진다.
+    // (이 테스트는 폴링 안전망을 60초로 늘려 두어, 회수 뒤 원래 소유자 쪽 구독은 바로 닫히지 않는다. 붙여 두기만 하고 끊는다.)
+    const keep = new AbortController();
+    const watching = fetch(`${baseA}/turns/${turnId}/events`, { headers: auth(conv), signal: keep.signal }).catch(() => undefined);
+    await new Promise((r) => setTimeout(r, 50));
     // A는 살아 있지만 heartbeat가 늦은 상황(긴 멈춤)을 흉내 낸다.
     await a.db.query(`UPDATE turns SET heartbeat_at = now() - interval '1 minute' WHERE id = $1`, [turnId]);
     expect(await turnsB.reapStale()).toBe(1);
     await turnsA.running.get(turnId);
+    keep.abort();
+    await watching;
 
     const turn = (await (await fetch(`${baseB}/turns/${turnId}`, { headers: auth(conv) })).json()) as any;
     expect(turn).toMatchObject({ status: 'failed', error_code: 'owner_lost' });
@@ -147,7 +154,8 @@ describe('인스턴스 두 개', () => {
     expect(Number(rows[0].n)).toBe(all.events.length);
     // 닫힌 턴 뒤에 partial 기록이 끼어들지 않는다.
     const msgs = (await (await fetch(`${baseB}/conversations/${conv}/messages`, { headers: auth(conv) })).json()) as any[];
-    expect(msgs.filter((m) => m.role === 'assistant')).toHaveLength(0);
+    // (회수 전에 원래 소유자가 tool call 메시지를 이미 썼을 수는 있다. 느린 환경에서 그렇다.)
+    expect(msgs.filter((m) => m.role === 'assistant' && m.content.partial)).toEqual([]);
   });
 
   it('LISTEN 연결이 끊겼다 다시 붙으면 기다리던 구독자가 DB에서 따라잡는다', async () => {
