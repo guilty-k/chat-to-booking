@@ -31,3 +31,34 @@ jobs:
       - run: npm run build
       - run: npm test
       - run: npm run test:int
+
+  # 화면 E2E는 브라우저 설치가 필요해 통합 테스트 잡 시간을 늘리지 않도록 따로 돈다.
+  e2e:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: app
+          POSTGRES_PASSWORD: app
+          POSTGRES_DB: chat_to_booking
+        ports:
+          - 55432:5432
+        options: >-
+          --health-cmd "pg_isready -U app -d chat_to_booking"
+          --health-interval 2s --health-timeout 3s --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - run: npm run test:e2e
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: playwright-traces
+          path: test-results/
+          retention-days: 7
