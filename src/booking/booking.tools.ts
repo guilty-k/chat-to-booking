@@ -61,24 +61,34 @@ export class BookingTools implements OnModuleInit {
     },
     run: async (args, _ctx, c) => {
       const query = str(args, 'query', 2000);
+      // 순서: 맞은 키워드 수 → 맞은 키워드 글자 수 합(더 구체적인 말이 이긴다) → 가격.
+      // "에어컨 청소"에서 에어컨(3자)이 청소(2자)를 이긴다. 가격은 앞의 두 기준이 같을 때만 본다.
       const rows = await c.query<{
         id: string;
         name: string;
         base_price: number;
         duration_min: number;
-        score: number;
+        matched: string[];
       }>(
-        `SELECT id, name, base_price, duration_min,
-                (SELECT count(*) FROM unnest(keywords) k WHERE strpos($1, k) > 0)::int AS score
-         FROM services
-         ORDER BY score DESC, base_price
+        `SELECT id, name, base_price, duration_min, matched
+         FROM services s,
+              LATERAL (SELECT coalesce(array_agg(k ORDER BY char_length(k) DESC, k), '{}') AS matched
+                       FROM unnest(s.keywords) k WHERE strpos($1, k) > 0) m
+         WHERE cardinality(matched) > 0
+         ORDER BY cardinality(matched) DESC,
+                  (SELECT sum(char_length(k)) FROM unnest(matched) k) DESC,
+                  base_price
          LIMIT 3`,
         [query],
       );
       return {
-        services: rows.rows
-          .filter((r) => r.score > 0)
-          .map((r) => ({ id: r.id, name: r.name, basePrice: r.base_price, durationMin: r.duration_min })),
+        services: rows.rows.map((r) => ({
+          id: r.id,
+          name: r.name,
+          basePrice: r.base_price,
+          durationMin: r.duration_min,
+          matched: r.matched,
+        })),
       };
     },
   };

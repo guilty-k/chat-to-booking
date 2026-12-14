@@ -148,4 +148,27 @@ describe('대화 → 예약 홀드 → 고객 확정', () => {
     const sameSlot = (await bookings.get(h2.data.result.bookingId)).slot_id === slotId;
     expect(before - after).toBe(sameSlot ? 2 : 1);
   });
+
+  it.each([
+    ['이사 청소 견적 받고 싶어요', 'svc_move_clean'],
+    ['에어컨 청소가 필요해요', 'svc_aircon'],
+    ['냉장고 청소', 'svc_fridge'],
+    ['집 청소 부탁해요', 'svc_home_clean'],
+    ['집이 너무 엉망이에요', 'svc_home_clean'],
+    ['욕실 곰팡이가 심해요', 'svc_mold'],
+    ['에어컨에서 냄새가 나요', 'svc_aircon'],
+    ['입주청소', 'svc_move_clean'],
+  ])('서비스 탐색: "%s" → %s (키워드 수 → 키워드 길이 → 가격)', async (query, expected) => {
+    const conv = await newConversation();
+    const turnId = (
+      await ctx.db.query<{ id: string }>(
+        `INSERT INTO turns (conversation_id, idempotency_key, status) VALUES ($1, gen_random_uuid()::text, 'completed') RETURNING id`,
+        [conv],
+      )
+    )[0].id;
+    const r = await tools.execute({ id: `q-${query}`, name: 'search_services', args: { query } }, { conversationId: conv, turnId });
+    const services = (r.result as any).services as Array<{ id: string; matched: string[] }>;
+    expect(services[0].id).toBe(expected);
+    expect(services[0].matched.length).toBeGreaterThan(0);
+  });
 });
