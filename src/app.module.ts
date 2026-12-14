@@ -1,5 +1,6 @@
+import { AccessLogMiddleware } from './observability/access-log.middleware';
 import { NoticesController } from './outbox/notices.controller';
-import { Module } from "@nestjs/common";
+import { MiddlewareConsumer, Module, NestModule } from "@nestjs/common";
 import { AccessService } from "./auth/access.service";
 import { BookingService } from "./booking/booking.service";
 import { BookingTools } from "./booking/booking.tools";
@@ -39,4 +40,9 @@ import { TurnsController } from "./turns/turns.controller";
     { provide: PARTNER_CLIENT, useFactory: createPartnerClient },
   ],
 })
-export class AppModule {}
+export class AppModule implements NestModule {
+  configure(consumer: MiddlewareConsumer): void {
+    // /health·/metrics는 남기지 않는다(헬스 체크와 수집이 몇 초마다 와서 로그를 덮는다).
+    consumer.apply(AccessLogMiddleware).forRoutes(TurnsController, BookingsController, NoticesController);
+  }
+}

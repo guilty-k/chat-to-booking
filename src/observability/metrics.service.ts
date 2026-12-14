@@ -35,6 +35,13 @@ export class MetricsService {
     buckets: [0.05, 0.1, 0.25, 0.5, 1, 2, 4, 8, 15],
     registers: [this.registry],
   });
+  readonly httpDuration = new Histogram({
+    name: 'chat_http_request_duration_seconds',
+    help: 'HTTP 요청 처리 시간(SSE는 스트림이 닫힐 때까지). route는 라우트 패턴',
+    labelNames: ['method', 'route', 'status'] as const,
+    buckets: [0.01, 0.05, 0.1, 0.25, 0.5, 1, 2, 4, 8, 15, 30, 60],
+    registers: [this.registry],
+  });
   readonly turnEvents = new Counter({
     name: 'chat_turn_events_total',
     help: '저장한 스트림 이벤트 수(종류별). DB 쓰기 부하를 보는 값',

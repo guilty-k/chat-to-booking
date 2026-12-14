@@ -1,3 +1,4 @@
+import { Logger } from '@nestjs/common';
 import { TurnService } from '../src/turns/turn.service';
 import { createTestApp } from './helpers';
 import { post, readSse, SseEvent, tokenStore } from './sse-client';
@@ -104,6 +105,93 @@ describe('구조화 로그와 지표', () => {
     expect(metric(after, 'chat_pg_listen_connected')).toBe(1);
     expect(metric(after, 'chat_db_pool_connections', { state: 'total' })).toBeGreaterThan(0);
     expect(metric(after, 'process_cpu_user_seconds_total')).toBeGreaterThan(0);
+  });
+});
+
+describe('HTTP 접근 로그', () => {
+  let ctx: Awaited<ReturnType<typeof createTestApp>>;
+  let base: string;
+  let spy: jest.SpyInstance;
+  const lines = () =>
+    [...spy.mock.calls, ...(errSpy?.mock.calls ?? [])]
+      .map(([m]) => m as Record<string, any>)
+      .filter((m) => m && typeof m === 'object' && m.event === 'http_request');
+  let errSpy: jest.SpyInstance | undefined;
+
+  beforeAll(async () => {
+    ctx = await createTestApp({ FAKE_LLM_TOKEN_DELAY_MS: '5', HOLD_SWEEP_INTERVAL_MS: '0' });
+    await ctx.app.listen(0);
+    base = (await ctx.app.getUrl()).replace('[::1]', 'localhost');
+    spy = jest.spyOn(Logger.prototype, 'log');
+    errSpy = jest.spyOn(Logger.prototype, 'error');
+  });
+  afterAll(async () => {
+    spy.mockRestore();
+    errSpy?.mockRestore();
+    await ctx.close();
+  });
+  async function lineFor(requestId: string) {
+    for (let i = 0; i < 100; i++) {
+      const l = lines().find((m) => m.requestId === requestId);
+      if (l) return l;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    throw new Error(`no access log for ${requestId}`);
+  }
+
+  it('요청마다 요청 ID·라우트 패턴·상태·시간을 한 줄로 남기고, ID·토큰·고객 말은 남기지 않는다', async () => {
+    const created = await fetch(`${base}/conversations`, { method: 'POST', headers: { 'x-request-id': 'req-create-1' } });
+    expect(created.headers.get('x-request-id')).toBe('req-create-1');
+    const { id: conv, token } = (await created.json()) as { id: string; token: string };
+    expect(await lineFor('req-create-1')).toMatchObject({ method: 'POST', route: '/conversations', status: 201, aborted: false });
+
+    const r = await readSse(
+      `${base}/conversations/${conv}/turns`,
+      post({ message: '집이 너무 엉망이에요' }, { authorization: `Bearer ${token}`, 'x-request-id': 'req-turn-1' }),
+    );
+    const turnLine = await lineFor('req-turn-1');
+    expect(turnLine).toMatchObject({
+      route: '/conversations/:id/turns',
+      status: 200,
+      aborted: false,
+      turnId: r.headers.get('x-turn-id'),
+    });
+    expect(turnLine.durationMs).toBeGreaterThanOrEqual(0);
+    const text = JSON.stringify(lines());
+    expect(text).not.toContain(conv);
+    expect(text).not.toContain(token);
+    expect(text).not.toContain('엉망');
+
+    const missing = await fetch(`${base}/bookings/00000000-0000-4000-8000-000000000000/confirm`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}`, 'x-request-id': 'req-404' },
+    });
+    expect(missing.status).toBeGreaterThanOrEqual(400);
+    expect(await lineFor('req-404')).toMatchObject({ route: '/bookings/:id/confirm', status: missing.status });
+
+    const body = await (await fetch(`${base}/metrics`)).text();
+    expect(body).toMatch(/chat_http_request_duration_seconds_count\{[^}]*route="\/conversations\/:id\/turns"[^}]*\} \d+/);
+  });
+
+  it('안전하지 않은 X-Request-Id는 버리고 새로 만든다. /health는 남기지 않는다', async () => {
+    const res = await fetch(`${base}/conversations`, { method: 'POST', headers: { 'x-request-id': 'bad id<script>' } });
+    const id = res.headers.get('x-request-id')!;
+    expect(id).toMatch(/^[0-9a-f-]{36}$/);
+    await lineFor(id);
+    const before = lines().length;
+    await fetch(`${base}/health`, { headers: { 'x-request-id': 'req-health' } });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(lines().slice(before).find((m) => m.requestId === 'req-health')).toBeUndefined();
+  });
+
+  it('고객이 스트림 도중 끊으면 aborted로 남는다', async () => {
+    const { id: conv, token } = (await (await fetch(`${base}/conversations`, { method: 'POST' })).json()) as any;
+    await readSse(
+      `${base}/conversations/${conv}/turns`,
+      post({ message: '[[slow]] 길게 말해 주세요' }, { authorization: `Bearer ${token}`, 'x-request-id': 'req-cut' }),
+      (ev) => ev.event === 'text_delta',
+    );
+    expect(await lineFor('req-cut')).toMatchObject({ route: '/conversations/:id/turns', aborted: true });
   });
 });
 
