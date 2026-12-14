@@ -65,13 +65,33 @@ npm run test:e2e              # 화면 E2E(Playwright, 처음엔 npx playwright 
 | POST | `/conversations/:id/turns` | `{message}`를 보내고 응답을 **SSE**로 받습니다. `Idempotency-Key` 헤더가 같으면 같은 턴을 재생합니다. 같은 키에 다른 메시지를 보내면 422(`idempotency_key_reused`)입니다. 키가 없으면 서버가 새로 만들므로 재전송 보호가 없습니다(화면은 보낼 때마다 키를 붙입니다). |
 | GET | `/turns/:id/events` | 이어받기입니다. `Last-Event-ID` 헤더나 `?after=` 다음부터 보냅니다. |
 | POST | `/turns/:id/cancel` | 모델 호출을 중단합니다. 응답은 202입니다. |
-| GET | `/turns/:id`, `/conversations/:id/messages` | 상태와 기록을 조회합니다. |
+| GET | `/turns/:id`, `/conversations/:id/messages` | 상태와 기록을 조회합니다. 실패한 턴의 `error_message`는 고객용 문장입니다. |
 | GET | `/bookings/:id` | 예약을 조회합니다. |
 | GET | `/conversations/:id/notices?after=` | 뒤에서 끝난 일(견적 요청 전달·실패)의 알림을 `id` 다음부터 받습니다. |
 | GET | `/metrics` | Prometheus 지표입니다. `METRICS_TOKEN`을 주면 그 토큰이 필요합니다. |
+| GET | `/health` | DB 연결을 확인합니다. 토큰이 필요 없습니다. |
 | POST | `/bookings/:id/confirm`, `/bookings/:id/cancel` | 고객이 직접 확정하거나 취소합니다. 변경 홀드를 확정하면 원래 예약이 같은 트랜잭션에서 취소됩니다. |
 
 `POST /conversations`와 `/health`·`/metrics`를 뺀 모든 요청에는 `Authorization: Bearer <대화 토큰>`이 필요합니다. 토큰이 없거나 형식이 틀리면 401, 그 대화의 토큰이 아니면 404입니다. 모든 응답에 `X-Request-Id`가 붙고(요청에 안전한 값을 주면 그대로), 같은 ID로 접근 로그를 찾을 수 있습니다.
+
+오류와 성공 상태 코드는 다음과 같습니다. 오류 본문에는 `code`가 있으면 함께 옵니다. 이 표와 위 API 표는 통합 테스트(`test/api-docs.int.ts`)가 실제 라우트·응답과 대조합니다.
+
+| 상태 | `code` | 언제 |
+|---:|---|---|
+| 201 | — | 대화를 만들었습니다. |
+| 202 | — | 취소 요청을 받았습니다. 결과는 종료 이벤트로 옵니다. |
+| 204 | — | 토큰을 폐기했습니다. |
+| 400 | — | 요청 형식이 틀렸습니다(메시지 1~2000자·NUL 문자, `Idempotency-Key` 길이, ID 형식, `after`). |
+| 401 | `token_required` | 대화 토큰이 없거나 형식이 틀렸습니다. |
+| 401 | `token_expired` | 마지막 사용 뒤 30일이 지난 토큰입니다. |
+| 401 | `token_revoked` | 폐기한 토큰입니다. |
+| 401 | `metrics_token_required` | `METRICS_TOKEN`이 설정됐는데 맞는 토큰이 없습니다. |
+| 404 | — | 없는 자원이거나 다른 대화의 자원입니다(둘을 구분하지 않습니다). |
+| 409 | `turn_in_progress` | 같은 대화에 진행 중인 턴이 있습니다. |
+| 409 | `not_running` | 이미 끝난 턴을 취소하려 했습니다. |
+| 409 | `hold_expired_or_closed` | 만료됐거나 이미 닫힌 홀드를 확정하려 했습니다. |
+| 422 | `idempotency_key_reused` | 같은 `Idempotency-Key`에 다른 메시지를 보냈습니다. |
+| 429 | `rate_limited` | 요청 한도를 넘었습니다. `Retry-After`가 붙습니다. |
 
 스트림 이벤트는 순서대로 다음과 같습니다.
 
