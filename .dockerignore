@@ -4,3 +4,9 @@ coverage
 .git
 .env
 *.local.md
+test
+e2e
+test-results
+playwright-report
+docs
+scripts
