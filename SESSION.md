@@ -64,4 +64,5 @@ v0.1(데모)에 이어 v0.2 작업을 아래 순서로 마쳤다(마지막 항�
 - **요청 한도**(#53): `rate_limits` 고정 창(한 문장 upsert). 턴: 대화별·IP별, 대화 만들기: IP별. 429 + Retry-After. IP는 해시. `TRUST_PROXY`는 기본 끔(Render 프록시 단계 미확인). 테스트 앱은 기본으로 한도를 끈다.
 - **kill -9 자동화**(#55): `test/kill.int.ts`가 서버를 자식 프로세스(ts-node)로 띄우고 SIGKILL. 회수·구독자 종료 이벤트·새 턴, 홀드 직후 죽였을 때 자리 수·기록 tool 짝. `CHAOS_REPEAT`, `npm run test:chaos`. 회수를 끄면 실패하는 것 확인.
 - **정리 작업**(#57): 만료 홀드는 기존 주기 작업이 있음, 알림·메시지·예약은 기록이라 남김. 새로 지우는 것: 하루 지난 `rate_limits`, 30일 지난 끝난 `outbox`(알림 참조는 NULL), 7일 지난 턴의 `turn_events`(종료 이벤트만 남김). advisory lock으로 한 인스턴스만, 1,000행씩.
+- **LLM 장애 경로**(#59): 고객용 문장(`customer-message.ts`)만 이벤트·조회 API로, 원문은 DB·로그. 가짜 LLM 재시도 분류를 실제와 맞춤(400은 재시도 안 함), `[[fail-after-tool:529]]`. 429·529·hang·stall·400·fail-all·tool 뒤 전환 통합 테스트(수정 전 7개 실패).
 - 남은 후보: 취소·변경·견적 tool을 넣은 부하 측정, 실제 모델로 알림·서비스 변경 대화 확인(비용이 들어 하지 않음).
