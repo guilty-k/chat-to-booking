@@ -1,11 +1,4 @@
-import {
-  ConflictException,
-  Injectable,
-  Logger,
-  NotFoundException,
-  BeforeApplicationShutdown,
-  OnModuleInit,
-} from '@nestjs/common';
+import { BeforeApplicationShutdown, ConflictException, Injectable, Logger, NotFoundException, OnModuleInit, UnprocessableEntityException } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { DbService, Queryable } from '../db/db.service';
 import { PgBus } from '../db/pg-bus';
@@ -219,10 +212,19 @@ export class TurnService implements OnModuleInit, BeforeApplicationShutdown {
           );
           return { turnId, replayed: false };
         }
-        const existing = await c.query<{ id: string }>(
-          'SELECT id FROM turns WHERE conversation_id = $1 AND idempotency_key = $2',
+        const existing = await c.query<{ id: string; text: string | null }>(
+          `SELECT t.id,
+                  (SELECT m.content->>'text' FROM messages m WHERE m.turn_id = t.id AND m.role = 'user' ORDER BY m.id LIMIT 1) AS text
+           FROM turns t WHERE t.conversation_id = $1 AND t.idempotency_key = $2`,
           [conversationId, idempotencyKey],
         );
+        // 같은 키인데 메시지가 다르면 재전송이 아니라 키를 잘못 재사용한 것이다. 예전 턴을 재생하면 새 메시지가 말없이 사라진다.
+        if (existing.rows[0].text !== text) {
+          throw new UnprocessableEntityException({
+            code: 'idempotency_key_reused',
+            message: '이 Idempotency-Key는 다른 메시지에 이미 쓰였습니다. 새 메시지에는 새 키를 쓰세요.',
+          });
+        }
         return { turnId: existing.rows[0].id, replayed: true };
       })
       .catch((err: { code?: string; constraint?: string }) => {

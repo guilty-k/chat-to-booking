@@ -53,7 +53,7 @@ npm test && npm run test:int  # 단위·통합(실제 PostgreSQL)
 | 메서드 | 경로 | 설명 |
 |---|---|---|
 | POST | `/conversations` | 대화를 만들고 `{id, token}`을 돌려줍니다. 토큰은 이 응답에서만 볼 수 있습니다. |
-| POST | `/conversations/:id/turns` | `{message}`를 보내고 응답을 **SSE**로 받습니다. `Idempotency-Key` 헤더가 같으면 같은 턴을 재생합니다. |
+| POST | `/conversations/:id/turns` | `{message}`를 보내고 응답을 **SSE**로 받습니다. `Idempotency-Key` 헤더가 같으면 같은 턴을 재생합니다. 같은 키에 다른 메시지를 보내면 422(`idempotency_key_reused`)입니다. 키가 없으면 서버가 새로 만들므로 재전송 보호가 없습니다(화면은 보낼 때마다 키를 붙입니다). |
 | GET | `/turns/:id/events` | 이어받기입니다. `Last-Event-ID` 헤더나 `?after=` 다음부터 보냅니다. |
 | POST | `/turns/:id/cancel` | 모델 호출을 중단합니다. 응답은 202입니다. |
 | GET | `/turns/:id`, `/conversations/:id/messages` | 상태와 기록을 조회합니다. |
