@@ -63,13 +63,17 @@ export class TurnsController {
     // IP 한도는 토큰 검사 전에(토큰 추측 시도도 센다), 대화 한도는 검사 뒤에(남이 내 대화의 한도를 쓰지 못하게) 센다.
     await this.rate.consume(res, `turn:ip:${this.rate.ipKey(req)}`, this.rate.limits.turnPerIp);
     await this.access.conversation(req, id);
-    await this.rate.consume(res, `turn:conv:${id}`, this.rate.limits.turnPerConversation);
+    const given = req.header('idempotency-key');
+    if (given !== undefined && given.length > 200) throw new BadRequestException('Idempotency-Key가 너무 깁니다.');
+    // 같은 키의 턴이 이미 있으면 새 턴을 만들지 않는 재생이다. 재전송이 한도를 써서 접수된 결과를 못 보는 일이 없게 대화 한도를 세지 않는다.
+    if (!(given && (await this.turns.hasTurn(id, given)))) {
+      await this.rate.consume(res, `turn:conv:${id}`, this.rate.limits.turnPerConversation);
+    }
     const message = typeof body?.message === 'string' ? body.message.trim() : '';
     if (!message || message.length > 2000) {
       throw new BadRequestException('message는 1~2000자 문자열이어야 합니다.');
     }
-    const key = req.header('idempotency-key') ?? randomUUID();
-    if (key.length > 200) throw new BadRequestException('Idempotency-Key가 너무 깁니다.');
+    const key = given ?? randomUUID();
 
     const { turnId, replayed } = await this.turns.startTurn(id, message, key);
     await pipeSse(req, res, (signal) => this.turns.events(turnId, 0, signal), {

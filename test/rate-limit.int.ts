@@ -64,6 +64,25 @@ describe('요청 한도(PostgreSQL 고정 창)', () => {
     const mine = await readSse(`${baseA}/conversations/${conv}/turns`, post({ message: '안녕하세요' }, auth(conv)));
     expect(mine.events.at(-1)!.event).toBe('turn_completed');
   });
+
+  it('한도를 다 쓴 뒤에도 같은 Idempotency-Key 재전송은 한도를 쓰지 않고 재생하고, 새 키는 429', async () => {
+    const conv = await store.create(baseA);
+    const send = (key: string) =>
+      fetch(`${baseA}/conversations/${conv}/turns`, post({ message: '안녕하세요' }, { ...auth(conv), 'idempotency-key': key }));
+    for (const k of ['k1', 'k2', 'k3']) {
+      const r = await send(k);
+      expect(r.status).toBe(200);
+      await r.text();
+    }
+    const again = await send('k1');
+    expect(again.status).toBe(200);
+    expect(again.headers.get('x-idempotent-replay')).toBe('true');
+    await again.text();
+    const fresh = await send('k4');
+    expect(fresh.status).toBe(429);
+    const row = await a.db.query<{ count: number }>(`SELECT count FROM rate_limits WHERE key = $1`, [`turn:conv:${conv}`]);
+    expect(row[0].count).toBe(4); // k1~k3과 거절된 k4. 재전송은 세지 않는다.
+  });
 });
 
 describe('IP별 대화 만들기 한도', () => {
