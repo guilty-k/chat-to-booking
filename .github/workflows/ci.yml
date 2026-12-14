@@ -31,6 +31,11 @@ jobs:
       - run: npm run build
       - run: npm test
       - run: npm run test:int
+      # 서버 시간대가 한국과 달라도 같은 결과인지(슬롯 날짜, 한국 시간 표기, 만료·한도 창)
+      - name: 다른 시간대에서 시간 관련 테스트
+        run: |
+          TZ=America/Los_Angeles npx jest --selectProjects unit src/booking/timezone.spec.ts
+          TZ=Pacific/Kiritimati npx jest --selectProjects int --runInBand test/timezone.int.ts
 
   # 화면 E2E는 브라우저 설치가 필요해 통합 테스트 잡 시간을 늘리지 않도록 따로 돈다.
   e2e:

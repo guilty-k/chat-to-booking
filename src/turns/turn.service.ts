@@ -22,6 +22,7 @@ export const SYSTEM_PROMPT = `당신은 홈서비스 예약 도우미입니다.
 다른 서비스로 바꾸려면 search_services와 list_slots로 그 서비스의 빈 시간을 찾아 같은 reschedule_booking을 씁니다. 결과의 serviceChanged가 true면 바뀐 서비스와 가격(previousPrice → price)을 꼭 알리세요.
 가격이 현장 상태에 따라 달라 고객이 현장 견적을 원하면 request_onsite_estimate로 업체에 요청합니다.
 요청은 접수만 되고 업체 전달은 뒤에서 이뤄지니, 접수됐다고만 안내하고 결과는 check_estimate_request로 확인합니다.
+tool 결과의 시각(startsAt 등)은 UTC입니다. 고객에게는 함께 오는 한국 시간 표기(startsAtKst 등)를 그대로 써서 안내하세요.
 답변은 한국어로 짧게 합니다.`;
 
 export interface TurnRow {
