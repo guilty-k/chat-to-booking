@@ -35,6 +35,11 @@ export const PARTNER_CLIENT = Symbol('PARTNER_CLIENT');
  * 실제 HTTP 업체 API. `POST {PARTNER_API_URL}/estimate-requests`에 `Idempotency-Key`를 싣는다.
  * 응답 201은 새 접수, 200은 같은 키로 이미 접수된 요청이라고 본다(업체 API 계약은 이 작품에서 정한 가정이다).
  */
+/** 업체 접수 번호의 모양. 이 값은 고객 알림과 모델 입력에 들어가므로 짧은 식별자만 받는다. */
+export const REFERENCE_RE = /^[A-Za-z0-9-]{1,40}$/;
+/** 업체 응답 본문 상한. 접수 번호 하나를 담는 응답이라 넉넉하다. */
+export const MAX_RESPONSE_BYTES = 16 * 1024;
+
 export class HttpPartnerClient implements PartnerClient {
   constructor(
     private readonly baseUrl: string,
@@ -53,15 +58,28 @@ export class HttpPartnerClient implements PartnerClient {
         },
         body: JSON.stringify(req),
         signal,
+        // 리다이렉트를 따라가면 고객 주소가 든 본문과 멱등성 키가 다른 곳으로 다시 간다. API 호출이라 따라갈 일이 없다.
+        redirect: 'error',
       });
     } catch (err) {
       throw new PartnerError(`partner unreachable: ${String((err as Error)?.message ?? err)}`, true);
     }
     if (res.status === 200 || res.status === 201) {
-      const body = (await res.json()) as { reference?: unknown };
-      if (typeof body.reference !== 'string') throw new PartnerError('partner response without reference', true, res.status);
+      // 업체 응답은 믿지 않는다: 크기를 자르고, 접수 번호는 정한 모양만 받는다.
+      // 잘못된 응답은 다시 보낸다(같은 멱등성 키라 업체 쪽은 한 건이다). 계속 그러면 최대 시도 뒤 실패로 닫힌다.
+      let body: { reference?: unknown };
+      try {
+        body = JSON.parse(await readLimited(res, MAX_RESPONSE_BYTES)) as { reference?: unknown };
+      } catch (err) {
+        throw new PartnerError(`partner response invalid: ${String((err as Error)?.message ?? err).slice(0, 80)}`, true, res.status);
+      }
+      if (typeof body?.reference !== 'string' || !REFERENCE_RE.test(body.reference)) {
+        throw new PartnerError('partner response without valid reference', true, res.status);
+      }
       return { reference: body.reference, duplicate: res.status === 200 };
     }
+    // 실패 응답 본문은 읽지 않으므로 닫아 연결을 돌려준다.
+    await res.body?.cancel().catch(() => undefined);
     // 408·429·5xx는 다시 보낸다. 나머지 4xx는 요청 자체가 틀린 것이라 다시 보내도 같다.
     const retryable = res.status === 408 || res.status === 429 || res.status >= 500;
     throw new PartnerError(`partner HTTP ${res.status}`, retryable, res.status);
@@ -110,7 +128,44 @@ export class FakePartnerClient implements PartnerClient {
   }
 }
 
-export function createPartnerClient(): PartnerClient {
-  const url = process.env.PARTNER_API_URL;
-  return url ? new HttpPartnerClient(url, process.env.PARTNER_API_TOKEN) : new FakePartnerClient();
+export function createPartnerClient(env: NodeJS.ProcessEnv = process.env): PartnerClient {
+  const url = env.PARTNER_API_URL;
+  if (!url) return new FakePartnerClient();
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new Error('PARTNER_API_URL이 URL 형식이 아닙니다.');
+  }
+  // 운영에서는 업체 토큰과 고객 주소가 평문으로 나가지 않게 https만 허용한다.
+  const allowed = env.NODE_ENV === 'production' ? ['https:'] : ['https:', 'http:'];
+  if (!allowed.includes(parsed.protocol)) {
+    throw new Error(`PARTNER_API_URL은 ${allowed.join(' 또는 ')}만 쓸 수 있습니다.`);
+  }
+  if (parsed.username || parsed.password) throw new Error('PARTNER_API_URL에 계정 정보를 넣지 말고 PARTNER_API_TOKEN을 쓰세요.');
+  return new HttpPartnerClient(url, env.PARTNER_API_TOKEN);
+}
+
+/** 본문을 limit 바이트까지만 읽는다. 넘으면 읽기를 멈추고 오류. */
+async function readLimited(res: Response, limit: number): Promise<string> {
+  const declared = Number(res.headers.get('content-length'));
+  if (Number.isFinite(declared) && declared > limit) {
+    await res.body?.cancel().catch(() => undefined);
+    throw new Error(`body too large (${declared})`);
+  }
+  if (!res.body) return '';
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > limit) {
+      await reader.cancel().catch(() => undefined);
+      throw new Error('body too large');
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks).toString('utf8');
 }
