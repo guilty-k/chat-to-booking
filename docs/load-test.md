@@ -11,6 +11,8 @@
 
 ```bash
 npm run build
+# 한 IP에서 대화를 수백 개 만들므로 요청 한도(#53)는 끈다.
+export RATE_CONVERSATIONS_PER_IP=0 RATE_TURNS_PER_IP=0
 PORT=3000 node dist/main.js &   # A
 PORT=3001 node dist/main.js &   # B
 CONC=100 node scripts/load.mjs

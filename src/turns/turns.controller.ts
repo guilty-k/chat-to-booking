@@ -14,6 +14,7 @@ import {
 import { randomUUID } from 'node:crypto';
 import type { Request, Response } from 'express';
 import { AccessService } from '../auth/access.service';
+import { RateLimitService } from '../auth/rate-limit.service';
 import { parseLastEventId, pipeSse } from './sse';
 import { TurnService } from './turn.service';
 
@@ -22,11 +23,13 @@ export class TurnsController {
   constructor(
     private readonly turns: TurnService,
     private readonly access: AccessService,
+    private readonly rate: RateLimitService,
   ) {}
 
   /** 토큰은 이 응답에서만 볼 수 있다. 이후 모든 요청에 Authorization: Bearer로 보낸다. */
   @Post('conversations')
-  async createConversation() {
+  async createConversation(@Req() req: Request, @Res({ passthrough: true }) res: Response) {
+    await this.rate.consume(res, `conv:ip:${this.rate.ipKey(req)}`, this.rate.limits.conversationPerIp);
     const { token, hash } = this.access.issue();
     const { id } = await this.turns.createConversation(hash);
     return { id, token };
@@ -49,7 +52,10 @@ export class TurnsController {
     @Req() req: Request,
     @Res() res: Response,
   ): Promise<void> {
+    // IP 한도는 토큰 검사 전에(토큰 추측 시도도 센다), 대화 한도는 검사 뒤에(남이 내 대화의 한도를 쓰지 못하게) 센다.
+    await this.rate.consume(res, `turn:ip:${this.rate.ipKey(req)}`, this.rate.limits.turnPerIp);
     await this.access.conversation(req, id);
+    await this.rate.consume(res, `turn:conv:${id}`, this.rate.limits.turnPerConversation);
     const message = typeof body?.message === 'string' ? body.message.trim() : '';
     if (!message || message.length > 2000) {
       throw new BadRequestException('message는 1~2000자 문자열이어야 합니다.');
