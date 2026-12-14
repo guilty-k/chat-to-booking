@@ -55,9 +55,10 @@ npm test && npm run test:int  # 단위·통합(실제 PostgreSQL)
 | POST | `/turns/:id/cancel` | 모델 호출을 중단합니다. 응답은 202입니다. |
 | GET | `/turns/:id`, `/conversations/:id/messages` | 상태와 기록을 조회합니다. |
 | GET | `/bookings/:id` | 예약을 조회합니다. |
+| GET | `/metrics` | Prometheus 지표입니다. `METRICS_TOKEN`을 주면 그 토큰이 필요합니다. |
 | POST | `/bookings/:id/confirm`, `/bookings/:id/cancel` | 고객이 직접 확정하거나 취소합니다. 변경 홀드를 확정하면 원래 예약이 같은 트랜잭션에서 취소됩니다. |
 
-`POST /conversations`를 뺀 모든 요청에는 `Authorization: Bearer <대화 토큰>`이 필요합니다. 토큰이 없거나 형식이 틀리면 401, 그 대화의 토큰이 아니면 404입니다.
+`POST /conversations`와 `/health`·`/metrics`를 뺀 모든 요청에는 `Authorization: Bearer <대화 토큰>`이 필요합니다. 토큰이 없거나 형식이 틀리면 401, 그 대화의 토큰이 아니면 404입니다.
 
 스트림 이벤트는 순서대로 다음과 같습니다.
 
@@ -128,6 +129,16 @@ npm test && npm run test:int  # 단위·통합(실제 PostgreSQL)
 - **남의 자원은 404입니다.** 403을 주면 그 ID가 있다는 사실이 드러납니다. 없는 자원과 남의 자원의 응답 본문을 같게 했습니다(통합 테스트).
 - **AI의 권한은 그대로입니다.** tool은 서버가 넘긴 대화 ID 안에서만 실행됩니다. 모델이 다른 대화나 예약 ID를 지어내도 닿을 경로가 없습니다.
 
+### 로그와 지표
+
+- **로그는 JSON 한 줄입니다.** Nest 11의 `ConsoleLogger`(`json: true`)를 그대로 씁니다. `NODE_ENV=production`(이미지 기본)이면 JSON, 개발에서는 사람이 읽는 형식이고 `LOG_FORMAT`으로 바꿉니다.
+- **턴 하나는 끝날 때 한 줄로 남깁니다**(`turn_finished`): 턴·대화 ID, 인스턴스, 상태·코드, 공급자, 걸린 시간, 첫 글자 시간, 모델 호출·tool·이벤트 수. tool 실행도 한 줄씩 남깁니다(`tool_executed`: 결과, 재생 여부, 걸린 시간). 고객이 쓴 내용과 모델 응답은 싣지 않습니다(테스트로 확인).
+- **지표는 `GET /metrics`(Prometheus 텍스트, `prom-client`)입니다.** 턴 수·시간·첫 글자 시간, 종류별 저장 이벤트 수(DB 쓰기 부하), 공급자 실패(다음 행동별), tool 실행, 고객 예약 API 결과·만료 회수, 회수한 턴, DB 풀 연결·대기, LISTEN 연결 상태와 Node 기본 지표를 냅니다. 부하 실험에서 본 병목(쓰기 횟수, 풀 대기)을 운영에서도 볼 수 있게 골랐습니다.
+- **레지스트리는 인스턴스마다 둡니다.** `prom-client`의 기본 전역 레지스트리를 쓰면 한 프로세스에 앱을 여러 개 띄우는 테스트에서 같은 이름이 두 번 등록됩니다.
+- **지표는 커밋된 것만 셉니다.** tool 실행은 트랜잭션이 끝난 뒤에 세므로 롤백된 실행은 들어가지 않습니다.
+- **`/metrics`는 토큰으로 막을 수 있습니다.** 고객 내용은 없지만 트래픽 규모와 실패율이 드러나서, `METRICS_TOKEN`을 주면 Bearer 토큰이 필요합니다. `render.yaml`은 Render가 값을 만들게 했습니다(`generateValue`).
+- 계측을 넣은 빌드와 넣기 전 빌드를 같은 조건(두 인스턴스, 동시 200, 번갈아 3회)에서 비교해 턴 시간이 늘지 않은 것을 확인했습니다(중앙값 2,343 → 2,189ms, 그날 기계 상태로 둘 다 평소보다 느림).
+
 ## 한계
 
 - **고객 계정이 없습니다.** 대화 토큰은 "이 대화를 만든 브라우저"만 증명합니다. 토큰을 잃으면 그 대화와 예약을 다시 열 수 없고, 토큰 만료·폐기도 없습니다. 실제 서비스라면 로그인한 고객 ID에 대화를 묶고, 이 토큰 자리에 세션을 둡니다.
@@ -150,6 +161,7 @@ npm test && npm run test:int  # 단위·통합(실제 PostgreSQL)
 | node-postgres (`pg`) | 코드 | github.com/brianc/node-postgres | MIT |
 | Anthropic TypeScript SDK | 코드 | github.com/anthropics/anthropic-sdk-typescript | Apache-2.0 |
 | Jest, ts-jest, supertest | 코드 | npm | MIT |
+| prom-client | 코드 | github.com/siimon/prom-client | Apache-2.0 |
 | PostgreSQL | 소프트웨어 | postgresql.org | PostgreSQL License |
 | PostgreSQL 문서 `NOTIFY`·`LISTEN` | 문서 | postgresql.org/docs/16/sql-notify.html | 동작 근거(커밋 시 전달, 세션 단위 등록)로 참고 |
 | 서비스 카탈로그·가격 | 데이터 | 데모용으로 지어낸 값 | — |

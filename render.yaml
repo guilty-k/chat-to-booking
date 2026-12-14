@@ -18,6 +18,9 @@ services:
         value: "30"
       - key: LLM_PROVIDER
         value: fake
+      # /metrics를 긁을 때 쓰는 토큰. Render가 256비트 값을 만들어 넣는다(Blueprint spec의 generateValue).
+      - key: METRICS_TOKEN
+        generateValue: true
 
 databases:
   - name: chat-to-booking-db
