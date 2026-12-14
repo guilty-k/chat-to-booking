@@ -73,6 +73,8 @@ export class TurnsController {
     if (!message || message.length > 2000) {
       throw new BadRequestException('message는 1~2000자 문자열이어야 합니다.');
     }
+    // PostgreSQL jsonb는 NUL 문자를 저장하지 못한다(500이 되기 전에 거른다).
+    if (message.includes('\u0000')) throw new BadRequestException('message에 NUL 문자를 넣을 수 없습니다.');
     const key = given ?? randomUUID();
 
     const { turnId, replayed } = await this.turns.startTurn(id, message, key);

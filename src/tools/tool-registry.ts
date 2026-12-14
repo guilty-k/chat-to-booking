@@ -89,13 +89,19 @@ export class ToolRegistry {
     ctx: ToolContext,
     record?: (client: PoolClient, outcome: ToolOutcome) => Promise<void>,
   ): Promise<ToolOutcome> {
+    // 모델이 객체가 아닌 인자를 보내면 빈 객체로 본다(필수 인자 검사에서 invalid_argument가 된다).
+    // jsonb는 NUL(\u0000)을 받지 않으므로, NUL이 든 인자는 기록에서 빼고 실행하지 않는다.
+    const raw = call.args;
+    const objectArgs = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+    const nulKey = Object.keys(objectArgs).find((k) => JSON.stringify(objectArgs[k] ?? null).includes('\\u0000') || k.includes('\u0000'));
+    const args = nulKey === undefined ? objectArgs : (JSON.parse(JSON.stringify(objectArgs).replace(/\\u0000/g, '')) as Record<string, unknown>);
     return this.db.tx(async (c) => {
       // 같은 키로 동시에 들어오면 뒤쪽 INSERT는 앞 트랜잭션이 끝날 때까지 기다린 뒤 충돌로 끝난다.
       const inserted = await c.query(
         `INSERT INTO tool_executions (conversation_id, tool_call_id, turn_id, name, args, status)
          VALUES ($1, $2, $3, $4, $5, 'running')
          ON CONFLICT (conversation_id, tool_call_id) DO NOTHING`,
-        [ctx.conversationId, call.id, ctx.turnId, call.name, call.args ?? {}],
+        [ctx.conversationId, call.id, ctx.turnId, call.name, args],
       );
       if (inserted.rowCount === 0) {
         const prev = await c.query<{ name: string; status: 'succeeded' | 'failed'; result: unknown }>(
@@ -115,10 +121,13 @@ export class ToolRegistry {
       if (!tool) {
         status = 'failed';
         result = { error: 'unknown_tool', name: call.name };
+      } else if (nulKey !== undefined) {
+        status = 'failed';
+        result = { error: `invalid_argument:${nulKey.replace(/\u0000/g, '')}` };
       } else {
         await c.query('SAVEPOINT tool_run');
         try {
-          result = await tool.run(call.args ?? {}, { ...ctx, toolCallId: call.id }, c);
+          result = await tool.run(args, { ...ctx, toolCallId: call.id }, c);
           status = 'succeeded';
           await c.query('RELEASE SAVEPOINT tool_run');
         } catch (err) {
