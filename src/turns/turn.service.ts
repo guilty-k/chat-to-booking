@@ -165,6 +165,14 @@ export class TurnService implements OnModuleInit, BeforeApplicationShutdown {
     return rows[0];
   }
 
+  async hasTurn(conversationId: string, idempotencyKey: string): Promise<boolean> {
+    const rows = await this.db.query('SELECT 1 FROM turns WHERE conversation_id = $1 AND idempotency_key = $2', [
+      conversationId,
+      idempotencyKey,
+    ]);
+    return rows.length > 0;
+  }
+
   async getTurn(turnId: string): Promise<TurnRow> {
     const rows = await this.db.query<TurnRow>(
       'SELECT id, conversation_id, status, error_code, error_message, provider FROM turns WHERE id = $1',
