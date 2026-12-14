@@ -1,4 +1,5 @@
-import { TurnService } from '../src/turns/turn.service';
+import { LLM_PRIMARY, LlmMessage, LlmProvider } from '../src/llm/types';
+import { toLlmMessage, TurnService } from '../src/turns/turn.service';
 import { createTestApp } from './helpers';
 import { post, readSse, text, tokenStore } from './sse-client';
 
@@ -189,5 +190,50 @@ describe('턴 스트리밍', () => {
     const turnId = cut.headers.get('x-turn-id')!;
     await fetch(`${base}/turns/${turnId}/cancel`, { method: 'POST', headers: auth() });
     await settle(turnId);
+  });
+  it('한 턴에서 대화 기록은 한 번만 읽고, 모델 호출마다 넘기는 기록은 DB에 쌓인 기록과 같다', async () => {
+    const conv = await newConversation();
+    const primary = ctx.app.get<LlmProvider>(LLM_PRIMARY);
+    const calls: LlmMessage[][] = [];
+    const orig = primary.stream.bind(primary);
+    const streamSpy = jest.spyOn(primary, 'stream').mockImplementation((req) => {
+      calls.push(JSON.parse(JSON.stringify(req.messages)));
+      return orig(req);
+    });
+    const querySpy = jest.spyOn(ctx.db, 'query');
+    const historyReads = () =>
+      querySpy.mock.calls.filter(([sql]) => String(sql).startsWith('SELECT role, content FROM messages')).length;
+    const dbHistory = async () =>
+      (
+        await ctx.db.query<{ role: string; content: Record<string, any> }>(
+          'SELECT role, content FROM messages WHERE conversation_id = $1 ORDER BY id',
+          [conv],
+        )
+      ).map((r) => toLlmMessage(r.role, r.content));
+
+    try {
+      // 1턴: 서비스 검색 → 빈 시간 조회 → 안내(모델 호출 3번). 2턴: 자리 잡기 → 안내(2번).
+      for (const [message, expectedCalls] of [
+        ['집이 너무 엉망이에요', 3],
+        ['내일 10시, 종로구 율곡로 1', 2],
+      ] as const) {
+        calls.length = 0;
+        querySpy.mockClear();
+        const r = await readSse(`${base}/conversations/${conv}/turns`, post({ message }, auth()));
+        expect(r.events.at(-1)!.event).toBe('turn_completed');
+        await settle(r.headers.get('x-turn-id')!);
+
+        expect(calls).toHaveLength(expectedCalls);
+        expect(historyReads()).toBe(1);
+        const stored = await dbHistory();
+        for (const sent of calls) expect(sent).toEqual(stored.slice(0, sent.length));
+        // 호출마다 직전 assistant·tool 메시지가 붙어 길어진다.
+        for (let i = 1; i < calls.length; i++) expect(calls[i].length).toBeGreaterThan(calls[i - 1].length);
+      }
+      expect(calls.at(-1)!.some((m) => m.role === 'tool' && m.name === 'hold_booking')).toBe(true);
+    } finally {
+      streamSpy.mockRestore();
+      querySpy.mockRestore();
+    }
   });
 });
