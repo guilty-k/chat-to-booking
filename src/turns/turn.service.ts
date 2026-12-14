@@ -44,6 +44,7 @@ export class TurnService implements OnModuleInit, BeforeApplicationShutdown {
   private readonly heartbeatMs = Number(process.env.TURN_HEARTBEAT_MS ?? 5000);
   private readonly leaseTtlMs = Number(process.env.TURN_LEASE_TTL_MS ?? 20_000);
   private readonly reapIntervalMs = Number(process.env.TURN_REAP_INTERVAL_MS ?? 5000);
+  private readonly sseQueueMax = Number(process.env.SSE_QUEUE_MAX ?? 1000);
   private readonly textFlushMs = Number(process.env.TEXT_FLUSH_MS ?? 40);
   private readonly pollFallbackMs = Number(process.env.TURN_POLL_FALLBACK_MS ?? 2000);
   private timers: NodeJS.Timeout[] = [];
@@ -515,6 +516,8 @@ export class TurnService implements OnModuleInit, BeforeApplicationShutdown {
     const queue: TurnEvent[] = [];
     let wake: (() => void) | undefined;
     const unlisten = this.hub.listen(turnId, (ev) => {
+      // 구독자가 따라오지 못해 큐가 상한을 넘으면 비운다. 이벤트는 DB에 있으므로 다음 이벤트에서 빈 구간을 DB로 채운다.
+      if (queue.length >= this.sseQueueMax) queue.length = 0;
       queue.push(ev);
       wake?.();
     });
@@ -582,6 +585,16 @@ export class TurnService implements OnModuleInit, BeforeApplicationShutdown {
             presence = setInterval(seen, Math.max(100, Math.floor(this.hub.idleAbortMs / 3)));
           }
           if (!dirty) {
+            // 끝난 턴인데 보낼 것이 없으면(종료 이벤트까지 이미 받은 Last-Event-ID) 기다리지 않고 닫는다.
+            // 종료 이벤트와 상태는 같은 트랜잭션으로 쓰이므로, 여기서 끝났다고 보이면 남은 이벤트는 아래 replay가 모두 읽는다.
+            const st = await this.db.query<{ status: string }>('SELECT status FROM turns WHERE id = $1', [turnId]);
+            if (st[0]?.status !== 'running') {
+              for (const ev of await replay()) {
+                last = ev.seq;
+                yield ev;
+              }
+              return;
+            }
             let timer: NodeJS.Timeout | undefined;
             await new Promise<void>((r) => {
               wake = r;
