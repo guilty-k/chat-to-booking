@@ -27,7 +27,7 @@ export class FakeLlmProvider implements LlmProvider {
     const lastUser = [...req.messages].reverse().find((m) => m.role === 'user') as
       | { role: 'user'; text: string }
       | undefined;
-    const userText = lastUser?.text ?? '';
+    const userText = customerText(lastUser?.text ?? '');
     const all = parseFaults(userText);
     const faults: Faults = this.injectFaults
       ? all
@@ -190,7 +190,7 @@ export function decide(messages: LlmMessage[], tools: string[]): Plan {
     return { text: '확인했어요.', toolCalls: [] };
   }
 
-  const userText = stripFaults(last?.role === 'user' ? last.text : '');
+  const userText = stripFaults(last?.role === 'user' ? customerText(last.text) : '');
 
   // 견적 진행 상황을 물으면 마지막으로 접수한 요청을 확인한다.
   if (/견적/.test(userText) && /어떻게|됐|상태|진행/.test(userText) && has('check_estimate_request')) {
@@ -261,11 +261,16 @@ export function wantsEstimate(text: string): boolean {
   return /견적/.test(text) && !/어떻게|됐|상태|진행/.test(text);
 }
 
+/** 고객 메시지 앞에 붙은 알림 줄([알림] …)을 뺀 고객의 말. 알림 속 단어로 의도를 고르지 않게 한다. */
+export function customerText(text: string): string {
+  return text.replace(/^(?:\[알림\][^\n]*\n)+\n?/, '');
+}
+
 /** 마지막 고객 메시지 원문(장애 표식 포함). 업체 장애 표식은 견적 메모로 넘겨야 해서 지우지 않는다. */
 function lastUserRaw(messages: LlmMessage[]): string {
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i];
-    if (m.role === 'user') return m.text;
+    if (m.role === 'user') return customerText(m.text);
   }
   return '';
 }
@@ -273,7 +278,7 @@ function lastUserRaw(messages: LlmMessage[]): string {
 function lastUserText(messages: LlmMessage[]): string {
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i];
-    if (m.role === 'user') return stripFaults(m.text);
+    if (m.role === 'user') return stripFaults(customerText(m.text));
   }
   return '';
 }

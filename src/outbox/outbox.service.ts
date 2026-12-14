@@ -7,6 +7,23 @@ import { EstimateRequest, PARTNER_CLIENT, PartnerClient, PartnerError } from './
 
 export const ESTIMATE_REQUEST = 'partner.estimate_request';
 
+/**
+ * 끝난 아웃박스 행(u: id, conversation_id, status, payload, result)에서 고객 알림을 만든다.
+ * 다시 시도할 행(pending)은 알리지 않는다. 같은 행의 알림은 하나뿐이다(outbox_id 유니크).
+ */
+const NOTICE_INSERT = `
+  INSERT INTO notices (conversation_id, outbox_id, status, text)
+  SELECT u.conversation_id, u.id, u.status,
+         CASE u.status
+           WHEN 'delivered' THEN format('현장 견적 요청(%s)이 업체에 접수됐습니다. 접수 번호 %s. 업체가 방문 일정을 연락드립니다.',
+                                        coalesce(s.name, u.payload->>'serviceId'), u.result->>'reference')
+           ELSE format('현장 견적 요청(%s)을 업체에 전달하지 못했습니다. 다시 요청해 주시면 새로 접수합니다.',
+                       coalesce(s.name, u.payload->>'serviceId'))
+         END
+  FROM u LEFT JOIN services s ON s.id = u.payload->>'serviceId'
+  WHERE u.status IN ('delivered', 'failed')
+  ON CONFLICT (outbox_id) DO NOTHING`;
+
 interface Claimed {
   id: string;
   kind: string;
@@ -141,20 +158,29 @@ export class OutboxService implements OnModuleInit, BeforeApplicationShutdown {
     try {
       const result = await this.call(row, ac.signal);
       // 임대가 아직 내 것일 때만 쓴다. 임대가 끝나 다른 인스턴스가 가져갔으면 그쪽이 쓴다(같은 키라 결과도 같다).
-      const u = await this.db.pool.query(
-        `UPDATE outbox SET status = 'delivered', result = $3, delivered_at = now(), locked_by = NULL, locked_until = NULL, last_error = NULL
-         WHERE id = $1 AND locked_by = $2 AND status = 'pending'`,
+      // 결과 기록과 고객 알림은 한 문장이다. 임대를 잃어 기록하지 못했으면 알림도 없다.
+      const u = await this.db.query<{ updated: number }>(
+        `WITH u AS (
+           UPDATE outbox SET status = 'delivered', result = $3, delivered_at = now(), locked_by = NULL, locked_until = NULL, last_error = NULL
+           WHERE id = $1 AND locked_by = $2 AND status = 'pending'
+           RETURNING id, conversation_id, status, payload, result
+         ), n AS (${NOTICE_INSERT})
+         SELECT count(*)::int AS updated FROM u`,
         [row.id, this.instanceId, result],
       );
-      this.record(row, 'delivered', Date.now() - started, u.rowCount === 1 ? undefined : 'lease_lost');
+      this.record(row, 'delivered', Date.now() - started, u[0].updated === 1 ? undefined : 'lease_lost');
     } catch (raw) {
       const err = raw instanceof PartnerError ? raw : new PartnerError(String((raw as Error)?.message ?? raw), true);
       const giveUp = !err.retryable || row.attempts >= this.maxAttempts;
       const delayMs = Math.min(this.retryMaxMs, this.retryBaseMs * 2 ** (row.attempts - 1));
-      await this.db.pool.query(
-        `UPDATE outbox SET status = $3, last_error = $4, locked_by = NULL, locked_until = NULL,
-                next_attempt_at = now() + make_interval(secs => $5)
-         WHERE id = $1 AND locked_by = $2 AND status = 'pending'`,
+      await this.db.query(
+        `WITH u AS (
+           UPDATE outbox SET status = $3, last_error = $4, locked_by = NULL, locked_until = NULL,
+                  next_attempt_at = now() + make_interval(secs => $5)
+           WHERE id = $1 AND locked_by = $2 AND status = 'pending'
+           RETURNING id, conversation_id, status, payload, result
+         ), n AS (${NOTICE_INSERT})
+         SELECT count(*)::int AS updated FROM u`,
         [row.id, this.instanceId, giveUp ? 'failed' : 'pending', err.message.slice(0, 200), delayMs / 1000],
       );
       this.record(row, giveUp ? 'failed' : 'retry', Date.now() - started, err.message, giveUp ? undefined : delayMs);

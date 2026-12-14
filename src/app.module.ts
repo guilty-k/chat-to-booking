@@ -1,3 +1,4 @@
+import { NoticesController } from './outbox/notices.controller';
 import { Module } from "@nestjs/common";
 import { AccessService } from "./auth/access.service";
 import { BookingService } from "./booking/booking.service";
@@ -23,6 +24,7 @@ import { TurnsController } from "./turns/turns.controller";
     TurnsController,
     BookingsController,
     MetricsController,
+    NoticesController,
   ],
   providers: [
     MetricsService,

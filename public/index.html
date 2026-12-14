@@ -29,6 +29,8 @@
   .bot.partial::after { content: " (중단됨)"; color: var(--warn); font-size: 12px; }
   .note { align-self: center; font-size: 12px; color: var(--muted); }
   .note.err { color: var(--err); }
+  .notice { align-self: stretch; font-size: 13px; padding: 8px 12px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); }
+  .notice.failed { border-color: var(--err); }
   .card { align-self: flex-start; border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; min-width: 260px; }
   .card b { display: block; margin-bottom: 4px; }
   .card .row { display: flex; gap: 8px; margin-top: 8px; align-items: center; }
@@ -84,7 +86,7 @@
 </main>
 <script>
 const $ = (id) => document.getElementById(id);
-const state = { conv: null, turnId: null, lastSeq: 0, abort: null, bot: null, running: false };
+const state = { conv: null, turnId: null, lastSeq: 0, abort: null, bot: null, running: false, waiting: 0, noticeAfter: 0, noticeTimer: null };
 
 const CHIPS = [
   '집이 너무 엉망이에요',
@@ -140,8 +142,26 @@ async function newConversation() {
   state.conv = body.id;
   // 토큰은 이 응답에서만 받는다. 데모라서 메모리에만 두고, 새로 고치면 대화도 새로 시작한다.
   state.token = body.token;
+  clearTimeout(state.noticeTimer); state.waiting = 0; state.noticeAfter = 0;
   $('chat').innerHTML = ''; $('events').innerHTML = '';
   add('note', '새 대화 ' + state.conv.slice(0, 8));
+}
+
+// 업체 전달은 뒤에서 이뤄지므로, 접수한 요청이 있는 동안만 알림을 이어 받는다.
+async function pollNotices() {
+  clearTimeout(state.noticeTimer);
+  const conv = state.conv;
+  try {
+    const res = await fetch('/conversations/' + conv + '/notices?after=' + state.noticeAfter, { headers: auth() });
+    if (res.ok && conv === state.conv) {
+      for (const n of await res.json()) {
+        state.noticeAfter = n.id;
+        state.waiting = Math.max(0, state.waiting - 1);
+        add('notice' + (n.status === 'failed' ? ' failed' : ''), '🔔 ' + n.text);
+      }
+    }
+  } catch (e) { /* 다음 차례에 다시 */ }
+  if (state.waiting > 0 && conv === state.conv) state.noticeTimer = setTimeout(pollNotices, 2000);
 }
 
 function handle(ev) {
@@ -159,6 +179,7 @@ function handle(ev) {
       break;
     case 'tool_result':
       if ((d.name === 'hold_booking' || d.name === 'reschedule_booking') && d.result && d.result.status === 'held') holdCard(d.result);
+      if (d.name === 'request_onsite_estimate' && d.result && d.result.status === 'queued') { state.waiting++; pollNotices(); }
       break;
     case 'attempt_failed':
       add('note', '⚠ ' + d.provider + ' ' + d.code + ' → ' + ({ retry: '재시도', fallback: '보조 공급자로 전환', give_up: '포기' })[d.next]);
