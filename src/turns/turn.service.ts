@@ -403,14 +403,19 @@ export class TurnService implements OnModuleInit, BeforeApplicationShutdown {
         // tool 실행에는 취소 신호를 넘기지 않는다. 시작한 tool은 끝까지 실행하고 결과를 남긴다.
         for (const call of toolCalls) {
           toolCount++;
-          const outcome = await this.tools.execute(call, { conversationId, turnId });
-          history.push(
-            await this.appendMessage(conversationId, turnId, 'tool', {
-              toolCallId: call.id,
-              name: call.name,
-              result: outcome.result,
-            }),
-          );
+          let recorded: LlmMessage | undefined;
+          const outcome = await this.tools.execute(call, { conversationId, turnId }, async (c, o) => {
+            // tool 결과 메시지는 실행 기록·부수 효과와 같은 트랜잭션으로 쓴다.
+            recorded = await this.appendMessage(
+              conversationId,
+              turnId,
+              'tool',
+              { toolCallId: call.id, name: call.name, result: o.result },
+              c,
+            );
+          });
+          // 재생(이미 실행된 tool call)이면 결과 메시지는 처음 실행할 때 이미 썼다. 모델에 넘길 기록에만 붙인다.
+          history.push(recorded ?? toLlmMessage('tool', { toolCallId: call.id, name: call.name, result: outcome.result }));
           await emit('tool_result', {
             id: call.id,
             name: call.name,
@@ -459,7 +464,20 @@ export class TurnService implements OnModuleInit, BeforeApplicationShutdown {
       'SELECT role, content FROM messages WHERE conversation_id = $1 ORDER BY id',
       [conversationId],
     );
-    return rows.map((r) => toLlmMessage(r.role, r.content));
+    const messages = rows.map((r) => toLlmMessage(r.role, r.content));
+    const dangling = findDanglingToolCalls(messages);
+    if (dangling.length === 0) return messages;
+    // 끊긴 턴이 남긴 결과 없는 tool call. 실행 기록이 있으면 그 결과를, 없으면 실행되지 않았다고 메운다.
+    const executed = await this.db.query<{ tool_call_id: string; result: unknown }>(
+      `SELECT tool_call_id, result FROM tool_executions
+       WHERE conversation_id = $1 AND tool_call_id = ANY($2) AND status IN ('succeeded', 'failed')`,
+      [conversationId, dangling.map((d) => d.id)],
+    );
+    const results = new Map(executed.map((e) => [e.tool_call_id, e.result]));
+    this.log.warn({ event: 'history_repaired', conversationId, toolCallIds: dangling.map((d) => d.id), recovered: results.size });
+    return repairHistory(messages, (call) =>
+      results.has(call.id) ? results.get(call.id) : { error: 'not_executed', message: '응답이 끊겨 이 요청은 실행되지 않았습니다.' },
+    );
   }
 
   // ---------------------------------------------------------------- 구독
@@ -565,6 +583,47 @@ export class TurnService implements OnModuleInit, BeforeApplicationShutdown {
       signal.removeEventListener('abort', onAbort);
     }
   }
+}
+
+/** 결과 메시지가 바로 뒤따르지 않는 assistant의 tool call. */
+export function findDanglingToolCalls(messages: LlmMessage[]): ToolCall[] {
+  const out: ToolCall[] = [];
+  messages.forEach((m, i) => {
+    if (m.role !== 'assistant' || m.toolCalls.length === 0) return;
+    const answered = new Set<string>();
+    for (let j = i + 1; j < messages.length; j++) {
+      const n = messages[j];
+      if (n.role !== 'tool') break;
+      answered.add(n.toolCallId);
+    }
+    for (const c of m.toolCalls) if (!answered.has(c.id)) out.push(c);
+  });
+  return out;
+}
+
+/**
+ * 결과 없는 tool call 바로 뒤에 결과 메시지를 끼워 넣는다(DB는 건드리지 않고 모델에 넘길 기록만).
+ * Messages API는 tool_use 다음 메시지에 그 tool_result가 있어야 하므로, 메우지 않으면 그 대화는 계속 실패한다.
+ */
+export function repairHistory(messages: LlmMessage[], resultFor: (call: ToolCall) => unknown): LlmMessage[] {
+  const out: LlmMessage[] = [];
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i];
+    out.push(m);
+    if (m.role !== 'assistant' || m.toolCalls.length === 0) continue;
+    let j = i + 1;
+    const answered = new Set<string>();
+    for (; j < messages.length && messages[j].role === 'tool'; j++) {
+      const t = messages[j] as Extract<LlmMessage, { role: 'tool' }>;
+      answered.add(t.toolCallId);
+      out.push(t);
+    }
+    for (const c of m.toolCalls) {
+      if (!answered.has(c.id)) out.push({ role: 'tool', toolCallId: c.id, name: c.name, result: resultFor(c) });
+    }
+    i = j - 1;
+  }
+  return out;
 }
 
 /** messages 행(role, content)을 모델에 넘기는 메시지로 바꾼다. DB에서 읽을 때와 이 턴이 쓸 때 같은 변환을 쓴다. */

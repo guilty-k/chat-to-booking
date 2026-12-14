@@ -114,6 +114,8 @@ npm test && npm run test:int  # 단위·통합(실제 PostgreSQL)
 ### tool 실행과 예약
 
 - **tool 실행은 한 번뿐입니다.** `tool_executions`의 PK는 `(대화 ID, tool call ID)`입니다. 실행 기록과 부수 효과(예약 행)를 같은 트랜잭션으로 써서, "예약은 됐는데 기록이 없다"는 상태가 생기지 않습니다. 같은 tool call이 동시에 두 번 오면 뒤쪽은 앞쪽의 커밋을 기다렸다가 저장된 결과(`replayed: true`)를 받습니다.
+- **tool 결과는 실행과 함께 기록합니다.** tool 결과 메시지를 실행 기록·부수 효과와 같은 트랜잭션으로 씁니다. 그래서 "홀드는 잡혔는데 대화 기록에는 그 결과가 없어 다음 턴의 모델이 모른다"는 상태가 생기지 않습니다.
+- **끊긴 턴의 tool call은 다음 턴에서 메웁니다.** assistant가 tool을 부른 뒤 실행 전에 서버가 죽으면 결과 없는 `tool_use`가 기록에 남습니다. Messages API는 `tool_use` 바로 다음 메시지에 그 결과가 있어야 해서 그대로 두면 그 대화는 계속 실패합니다. 기록을 읽을 때 결과 없는 tool call을 찾아, `tool_executions`에 결과가 있으면 그 결과로, 없으면 `not_executed`로 메워 모델에 넘깁니다(DB 기록은 그대로).
 - **서비스 탐색은 결정적입니다.** 고객 말에 들어 있는 키워드 수 → 맞은 키워드의 글자 수 합(더 구체적인 말) → 가격 순으로 고릅니다. "에어컨 청소"는 에어컨(3자)이 청소(2자)를 이겨 에어컨 세척이 됩니다. 결과에 맞은 키워드(`matched`)를 넣어 모델이 근거를 봅니다.
 - **tool 실패 처리**: tool 예외가 나면 SAVEPOINT로 부수 효과만 되돌리고 실패를 기록합니다. 내부 오류 내용은 모델에 넘기지 않습니다.
 - **정원**: 홀드는 슬롯 행을 `SELECT … FOR UPDATE`로 잠그고, 정원 검사와 증가를 한 덩어리로 합니다. 정원 2인 슬롯에 홀드 6건을 동시에 넣으면 2건만 잡힙니다(통합 테스트).
@@ -177,4 +179,5 @@ npm test && npm run test:int  # 단위·통합(실제 PostgreSQL)
 | prom-client | 코드 | github.com/siimon/prom-client | Apache-2.0 |
 | PostgreSQL | 소프트웨어 | postgresql.org | PostgreSQL License |
 | PostgreSQL 문서 `NOTIFY`·`LISTEN` | 문서 | postgresql.org/docs/16/sql-notify.html | 동작 근거(커밋 시 전달, 세션 단위 등록)로 참고 |
+| Claude 문서 "Handle tool calls" | 문서 | platform.claude.com/docs/en/agents-and-tools/tool-use/handle-tool-calls | 동작 근거(`tool_result`는 `tool_use` 바로 다음 메시지에, 내용의 맨 앞에)로 참고 |
 | 서비스 카탈로그·가격 | 데이터 | 데모용으로 지어낸 값 | — |
