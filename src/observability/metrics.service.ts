@@ -35,6 +35,12 @@ export class MetricsService {
     buckets: [0.05, 0.1, 0.25, 0.5, 1, 2, 4, 8, 15],
     registers: [this.registry],
   });
+  readonly cleanupDeleted = new Counter({
+    name: 'chat_cleanup_deleted_total',
+    help: '정리 작업이 지운 행 수(테이블별)',
+    labelNames: ['table'] as const,
+    registers: [this.registry],
+  });
   readonly httpDuration = new Histogram({
     name: 'chat_http_request_duration_seconds',
     help: 'HTTP 요청 처리 시간(SSE는 스트림이 닫힐 때까지). route는 라우트 패턴',
