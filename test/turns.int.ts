@@ -202,7 +202,7 @@ describe('턴 스트리밍', () => {
     });
     const querySpy = jest.spyOn(ctx.db, 'query');
     const historyReads = () =>
-      querySpy.mock.calls.filter(([sql]) => String(sql).startsWith('SELECT role, content FROM messages')).length;
+      querySpy.mock.calls.filter(([sql]) => /FROM messages m WHERE m.conversation_id/.test(String(sql))).length;
     const dbHistory = async () =>
       (
         await ctx.db.query<{ role: string; content: Record<string, any> }>(

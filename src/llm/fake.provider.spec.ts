@@ -1,4 +1,5 @@
 import { changeIntent, decide, extractAddress, FakeLlmProvider, parseFaults, stripFaults } from './fake.provider';
+import { customerText } from './fake.provider';
 import { LlmEvent, ProviderError } from './types';
 
 async function collect(it: AsyncIterable<LlmEvent>): Promise<LlmEvent[]> {
@@ -65,5 +66,13 @@ describe('FakeLlmProvider', () => {
       { role: 'user' as const, text: '13시로 바꿔 주세요' },
     ];
     expect(decide(msgs, tools).toolCalls[0]).toMatchObject({ name: 'list_bookings' });
+  });
+});
+
+describe('customerText', () => {
+  it('앞에 붙은 알림 줄만 빼고 고객의 말을 남긴다', () => {
+    expect(customerText('[알림] 현장 견적 요청이 접수됐습니다.\n[알림] 둘째\n\n고마워요')).toBe('고마워요');
+    expect(customerText('고마워요 [알림] 아님')).toBe('고마워요 [알림] 아님');
+    expect(customerText('견적 받고 싶어요')).toBe('견적 받고 싶어요');
   });
 });

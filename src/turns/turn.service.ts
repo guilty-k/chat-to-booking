@@ -207,9 +207,14 @@ export class TurnService implements OnModuleInit, BeforeApplicationShutdown {
         );
         if (inserted.rows[0]) {
           const turnId = inserted.rows[0].id;
-          await c.query(
-            `INSERT INTO messages (conversation_id, turn_id, role, content) VALUES ($1, $2, 'user', $3)`,
+          const msg = await c.query<{ id: string }>(
+            `INSERT INTO messages (conversation_id, turn_id, role, content) VALUES ($1, $2, 'user', $3) RETURNING id`,
             [conversationId, turnId, { text }],
+          );
+          // 아직 대화에 붙지 않은 알림(뒤에서 끝난 견적 요청 등)을 이 고객 메시지에 붙인다. 한 번 붙으면 바뀌지 않는다.
+          await c.query(
+            `UPDATE notices SET attached_message_id = $2 WHERE conversation_id = $1 AND attached_message_id IS NULL`,
+            [conversationId, msg.rows[0].id],
           );
           return { turnId, replayed: false };
         }
@@ -460,11 +465,13 @@ export class TurnService implements OnModuleInit, BeforeApplicationShutdown {
   }
 
   private async loadHistory(conversationId: string): Promise<LlmMessage[]> {
-    const rows = await this.db.query<{ role: string; content: Record<string, any> }>(
-      'SELECT role, content FROM messages WHERE conversation_id = $1 ORDER BY id',
+    const rows = await this.db.query<{ role: string; content: Record<string, any>; notices: string[] | null }>(
+      `SELECT m.role, m.content,
+              (SELECT array_agg(n.text ORDER BY n.id) FROM notices n WHERE n.attached_message_id = m.id) AS notices
+       FROM messages m WHERE m.conversation_id = $1 ORDER BY m.id`,
       [conversationId],
     );
-    const messages = rows.map((r) => toLlmMessage(r.role, r.content));
+    const messages = rows.map((r) => withNotices(toLlmMessage(r.role, r.content), r.notices));
     const dangling = findDanglingToolCalls(messages);
     if (dangling.length === 0) return messages;
     // 끊긴 턴이 남긴 결과 없는 tool call. 실행 기록이 있으면 그 결과를, 없으면 실행되지 않았다고 메운다.
@@ -583,6 +590,15 @@ export class TurnService implements OnModuleInit, BeforeApplicationShutdown {
       signal.removeEventListener('abort', onAbort);
     }
   }
+}
+
+/**
+ * 고객 메시지에 붙은 알림을 그 메시지 앞에 둔다(모델이 보는 기록에서만).
+ * 알림은 붙은 뒤 바뀌지 않으므로 같은 대화의 기록 앞부분은 턴마다 같다.
+ */
+export function withNotices(m: LlmMessage, notices: string[] | null): LlmMessage {
+  if (m.role !== 'user' || !notices?.length) return m;
+  return { role: 'user', text: `${notices.map((t) => `[알림] ${t}`).join('\n')}\n\n${m.text}` };
 }
 
 /** 결과 메시지가 바로 뒤따르지 않는 assistant의 tool call. */
