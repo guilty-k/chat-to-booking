@@ -264,7 +264,7 @@ export class BookingTools implements OnModuleInit {
     spec: {
       name: 'reschedule_booking',
       description:
-        '이 대화의 예약을 같은 서비스의 다른 시간으로 바꾸기 위해 새 시간에 홀드를 잡는다. 고객이 새 홀드를 확정해야 바뀌고, 그때 원래 예약이 취소된다.',
+        '이 대화의 예약을 다른 시간(다른 서비스의 슬롯도 가능)으로 바꾸기 위해 새 시간에 홀드를 잡는다. 고객이 새 홀드를 확정해야 바뀌고, 그때 원래 예약이 취소된다. 서비스가 바뀌면 가격도 그 서비스 가격으로 바뀐다(serviceChanged, previousPrice).',
       inputSchema: {
         type: 'object',
         properties: { bookingId: { type: 'string' }, slotId: { type: 'string' } },
@@ -292,7 +292,8 @@ export class BookingTools implements OnModuleInit {
           address: string;
           status: string;
           hold_expires_at: Date;
-        }>('SELECT service_id, slot_id, address, status, hold_expires_at FROM bookings WHERE id = $1 FOR UPDATE', [
+          price: number;
+        }>('SELECT service_id, slot_id, address, status, hold_expires_at, price FROM bookings WHERE id = $1 FOR UPDATE', [
           rootId,
         ])
       ).rows[0];
@@ -308,7 +309,8 @@ export class BookingTools implements OnModuleInit {
       ).rows[0];
       const slots = await lockSlots(c, prev ? [slotId, prev.slot_id] : [slotId]);
       const s = slots.get(slotId);
-      if (!s || s.service_id !== root.service_id) throw new ToolInputError('unknown_slot');
+      if (!s) throw new ToolInputError('unknown_slot');
+      // 새 홀드의 서비스·가격은 고른 슬롯의 서비스를 따른다(다른 서비스로 바꾸는 것도 같은 흐름).
       if (s.starts_at.getTime() < Date.now()) return { status: 'unavailable', reason: 'past_slot', bookingId: rootId };
       // 앞의 변경 홀드가 같은 슬롯에 있으면 그 자리를 넘겨받는다.
       const freed = prev?.slot_id === slotId ? 1 : 0;
@@ -319,15 +321,15 @@ export class BookingTools implements OnModuleInit {
         await c.query('UPDATE slots SET reserved = reserved - 1 WHERE id = $1', [prev.slot_id]);
       }
       await c.query('UPDATE slots SET reserved = reserved + 1 WHERE id = $1', [slotId]);
-      const price = await c.query<{ base_price: number }>('SELECT base_price FROM services WHERE id = $1', [
-        root.service_id,
+      const price = await c.query<{ base_price: number; name: string }>('SELECT base_price, name FROM services WHERE id = $1', [
+        s.service_id,
       ]);
       const holdSeconds = HOLD_SECONDS();
       const b = await c.query<{ id: string; hold_expires_at: Date }>(
         `INSERT INTO bookings (conversation_id, service_id, slot_id, address, price, status, hold_expires_at, replaces_booking_id)
          VALUES ($1, $2, $3, $4, $5, 'held', now() + make_interval(secs => $6), $7)
          RETURNING id, hold_expires_at`,
-        [ctx.conversationId, root.service_id, slotId, root.address, price.rows[0].base_price, holdSeconds, rootId],
+        [ctx.conversationId, s.service_id, slotId, root.address, price.rows[0].base_price, holdSeconds, rootId],
       );
       const prevStart = await c.query<{ starts_at: Date }>('SELECT starts_at FROM slots WHERE id = $1', [root.slot_id]);
       return {
@@ -338,6 +340,10 @@ export class BookingTools implements OnModuleInit {
         startsAt: s.starts_at.toISOString(),
         previousStartsAt: prevStart.rows[0].starts_at.toISOString(),
         price: price.rows[0].base_price,
+        previousPrice: root.price,
+        serviceId: s.service_id,
+        serviceName: price.rows[0].name,
+        serviceChanged: s.service_id !== root.service_id,
         holdSeconds,
         holdExpiresAt: b.rows[0].hold_expires_at.toISOString(),
       };

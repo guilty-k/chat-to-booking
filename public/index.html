@@ -281,7 +281,9 @@ function holdCard(r) {
   const when = new Date(r.startsAt).toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: 'numeric', timeZone: 'Asia/Seoul' });
   card.innerHTML = '<b>' + (r.replacesBookingId ? '예약 변경 홀드' : '예약 홀드') + '</b><div class="info"></div><div class="row"><button class="primary">예약 확정</button><button>홀드 취소</button><span class="left"></span></div><div class="st"></div>';
   const prevWhen = r.previousStartsAt && new Date(r.previousStartsAt).toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: 'numeric', timeZone: 'Asia/Seoul' });
-  card.querySelector('.info').textContent = (prevWhen ? prevWhen + ' → ' : '') + when + ' · ' + r.price.toLocaleString('ko-KR') + '원' + (prevWhen ? ' (확정하면 원래 예약은 취소)' : '');
+  const won = (n) => n.toLocaleString('ko-KR') + '원';
+  card.querySelector('.info').textContent = (r.serviceChanged ? r.serviceName + '(으)로 변경 · ' : '') + (prevWhen ? prevWhen + ' → ' : '') + when + ' · '
+    + (r.serviceChanged && r.previousPrice !== r.price ? won(r.previousPrice) + ' → ' : '') + won(r.price) + (prevWhen ? ' (확정하면 원래 예약은 취소)' : '');
   const [ok, no] = card.querySelectorAll('button');
   const left = card.querySelector('.left'), st = card.querySelector('.st');
   const until = new Date(r.holdExpiresAt).getTime();
