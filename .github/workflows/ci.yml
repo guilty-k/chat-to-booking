@@ -27,6 +27,8 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
+      # 운영 의존성의 high 이상 취약점은 CI를 멈춘다(개발 의존성은 overrides로 관리)
+      - run: npm audit --omit=dev --audit-level=high
       - run: npm run typecheck
       - run: npm run build
       - run: npm test

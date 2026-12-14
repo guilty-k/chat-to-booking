@@ -50,6 +50,8 @@ npm run test:e2e              # 화면 E2E(Playwright, 처음엔 npx playwright 
 
 화면 E2E(`e2e/demo.e2e.ts`)는 테스트 전용 DB와 가짜 LLM·업체로 서버를 띄우고, 실제 브라우저에서 홀드 카드 확정 → 대화로 시간 변경 → 변경 카드 확정(원래 카드가 취소로 바뀜), 연결 끊기 → 이어받기(화면에 보인 글과 저장된 응답이 같음), 현장 견적 → 알림 말풍선을 돕니다. CI에서는 브라우저 설치 때문에 별도 잡으로 돕니다. 설치된 Chrome으로 돌리려면 `PW_CHROME_PATH`에 실행 파일 경로를 줍니다.
 
+운영 이미지(`Dockerfile`)는 다단계 빌드로 운영 의존성과 빌드 결과만 담고(소스맵·테스트 제외), `node` 사용자로 돌며 코드 파일은 root 소유라 실행 중에 고칠 수 없습니다. CI는 운영 의존성에 high 이상 취약점이 있으면 멈춥니다(`npm audit --omit=dev --audit-level=high`). 개발 의존성의 `glob`·`minimatch`는 `overrides`로 고쳐진 버전을 씁니다.
+
 인스턴스 두 개로 돌려 보려면 터미널 두 개에서 `PORT=3000 npm run dev`와 `PORT=3001 npm run dev`를 띄웁니다. 한쪽에서 시작한 턴의 `GET /turns/:id/events`를 다른 쪽에 요청하면 이어받습니다.
 
 실제 모델로 돌리려면 `LLM_PROVIDER=anthropic`과 `ANTHROPIC_API_KEY`를 줍니다. 모델은 `ANTHROPIC_MODEL`로 고르며 기본값은 `claude-opus-5-5`입니다. **실제 API로 호출해 본 적은 아직 없습니다**(아래 "확인하지 못한 것").
