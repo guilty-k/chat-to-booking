@@ -18,11 +18,13 @@ export interface BookingRow {
   status: 'held' | 'confirmed' | 'expired' | 'cancelled';
   hold_expires_at: Date;
   confirmed_at: Date | null;
+  replaces_booking_id: string | null;
 }
 
 /**
  * 고객이 직접 하는 예약 단계(확정·취소)와 만료된 홀드 회수.
- * 잠금 순서는 항상 bookings → slots다(홀드 tool은 새 예약 행만 만들고 slots만 잠근다).
+ * 잠금 순서는 항상 원래 예약 → 변경 홀드 → slots다(홀드 tool은 새 예약 행만 만들고 slots만 잠근다).
+ * 예약 변경(reschedule_booking)도 같은 순서로 잠그므로, 변경과 확정·취소가 엇갈려도 교착되지 않는다.
  */
 @Injectable()
 export class BookingService implements OnModuleInit, OnApplicationShutdown {
@@ -55,6 +57,15 @@ export class BookingService implements OnModuleInit, OnApplicationShutdown {
   async confirm(id: string): Promise<BookingRow> {
     // 거절 사유는 트랜잭션 밖에서 던진다. 안에서 던지면 만료 회수까지 롤백된다.
     const outcome = await this.db.tx(async (c) => {
+      // 변경 홀드면 원래 예약을 먼저 잠근다(잠금 순서). replaces_booking_id는 바뀌지 않는 값이라 잠그지 않고 읽어도 된다.
+      const pre = await c.query<{ replaces_booking_id: string | null }>(
+        'SELECT replaces_booking_id FROM bookings WHERE id = $1',
+        [id],
+      );
+      const rootId = pre.rows[0]?.replaces_booking_id;
+      const root = rootId
+        ? (await c.query<BookingRow>('SELECT * FROM bookings WHERE id = $1 FOR UPDATE', [rootId])).rows[0]
+        : undefined;
       const rows = await c.query<BookingRow>('SELECT * FROM bookings WHERE id = $1 FOR UPDATE', [id]);
       const b = rows.rows[0];
       if (!b) return { notFound: true as const };
@@ -64,6 +75,11 @@ export class BookingService implements OnModuleInit, OnApplicationShutdown {
           `UPDATE bookings SET status = 'confirmed', confirmed_at = now() WHERE id = $1 RETURNING *`,
           [id],
         );
+        // 변경 확정: 원래 예약을 같은 트랜잭션에서 취소한다. 원래 예약이 이미 닫혔으면(고객이 먼저 취소, 홀드 만료) 새 시간만 남는다.
+        if (root && (root.status === 'confirmed' || root.status === 'held')) {
+          await c.query(`UPDATE bookings SET status = 'cancelled' WHERE id = $1`, [root.id]);
+          await c.query('UPDATE slots SET reserved = reserved - 1 WHERE id = $1', [root.slot_id]);
+        }
         return { booking: u.rows[0] };
       }
       if (b.status === 'held') {
@@ -87,7 +103,14 @@ export class BookingService implements OnModuleInit, OnApplicationShutdown {
       const b = rows.rows[0];
       if (!b) throw new NotFoundException('booking not found');
       if (b.status === 'cancelled' || b.status === 'expired') return b;
-      await c.query('UPDATE slots SET reserved = reserved - 1 WHERE id = $1', [b.slot_id]);
+      // 원래 예약을 취소하면 진행 중인 변경 홀드도 같이 취소한다. 남겨 두면 나중에 그 홀드를 확정할 때 취소한 예약이 되살아난 것처럼 보인다.
+      const pending = await c.query<{ id: string; slot_id: string }>(
+        `SELECT id, slot_id FROM bookings WHERE replaces_booking_id = $1 AND status = 'held' FOR UPDATE`,
+        [id],
+      );
+      const slotIds = [b.slot_id, ...pending.rows.map((r) => r.slot_id)].sort();
+      for (const slotId of slotIds) await c.query('UPDATE slots SET reserved = reserved - 1 WHERE id = $1', [slotId]);
+      await c.query(`UPDATE bookings SET status = 'cancelled' WHERE id = ANY($1)`, [pending.rows.map((r) => r.id)]);
       const u = await c.query<BookingRow>(
         `UPDATE bookings SET status = 'cancelled' WHERE id = $1 RETURNING *`,
         [id],

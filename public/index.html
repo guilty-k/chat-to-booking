@@ -92,6 +92,7 @@ const CHIPS = [
   '[[fail:503]] 욕실 곰팡이가 심해요',
   '[[midfail]] 냉장고 청소가 필요해요',
   '[[slow]] 이사 들어가기 전에 청소하고 싶어요',
+  '예약 취소해 주세요',
 ];
 for (const c of CHIPS) {
   const b = document.createElement('button');
@@ -157,7 +158,7 @@ function handle(ev) {
       add('note', '🔧 ' + d.name + ' 실행');
       break;
     case 'tool_result':
-      if (d.name === 'hold_booking' && d.result && d.result.status === 'held') holdCard(d.result);
+      if ((d.name === 'hold_booking' || d.name === 'reschedule_booking') && d.result && d.result.status === 'held') holdCard(d.result);
       break;
     case 'attempt_failed':
       add('note', '⚠ ' + d.provider + ' ' + d.code + ' → ' + ({ retry: '재시도', fallback: '보조 공급자로 전환', give_up: '포기' })[d.next]);
@@ -251,12 +252,15 @@ $('btn-cancel').onclick = async () => {
 };
 $('btn-new').onclick = () => { if (!state.running) newConversation(); };
 
+// 예약 ID → 카드(상태 표시 함수, 원래 예약 ID). 변경을 확정하면 원래 예약 카드도 바꾼다.
+const cardsById = new Map();
 function holdCard(r) {
   const card = document.createElement('div');
   card.className = 'card';
   const when = new Date(r.startsAt).toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: 'numeric', timeZone: 'Asia/Seoul' });
-  card.innerHTML = '<b>예약 홀드</b><div class="info"></div><div class="row"><button class="primary">예약 확정</button><button>홀드 취소</button><span class="left"></span></div><div class="st"></div>';
-  card.querySelector('.info').textContent = when + ' · ' + r.price.toLocaleString('ko-KR') + '원';
+  card.innerHTML = '<b>' + (r.replacesBookingId ? '예약 변경 홀드' : '예약 홀드') + '</b><div class="info"></div><div class="row"><button class="primary">예약 확정</button><button>홀드 취소</button><span class="left"></span></div><div class="st"></div>';
+  const prevWhen = r.previousStartsAt && new Date(r.previousStartsAt).toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: 'numeric', timeZone: 'Asia/Seoul' });
+  card.querySelector('.info').textContent = (prevWhen ? prevWhen + ' → ' : '') + when + ' · ' + r.price.toLocaleString('ko-KR') + '원' + (prevWhen ? ' (확정하면 원래 예약은 취소)' : '');
   const [ok, no] = card.querySelectorAll('button');
   const left = card.querySelector('.left'), st = card.querySelector('.st');
   const until = new Date(r.holdExpiresAt).getTime();
@@ -265,13 +269,28 @@ function holdCard(r) {
     left.textContent = s ? Math.floor(s / 60) + '분 ' + (s % 60) + '초 남음' : '만료';
     if (!s) clearInterval(tick);
   }, 500);
+  const show = (status, label) => {
+    card.dataset.status = status;
+    st.className = 'st status-' + status;
+    st.textContent = label || ({ confirmed: '확정됨', cancelled: '취소됨', expired: '홀드가 만료되었습니다' })[status] || status;
+    if (status !== 'held') { ok.disabled = true; clearInterval(tick); left.textContent = ''; }
+    // 확정된 예약은 고객이 직접 취소할 수 있게 취소 버튼을 남긴다(대화로는 확정된 예약을 취소하지 않는다).
+    if (status === 'confirmed') no.textContent = '예약 취소';
+    else if (status !== 'held') no.disabled = true;
+  };
+  cardsById.set(r.bookingId, { show, card, replaces: r.replacesBookingId });
   const act = async (path) => {
     const res = await fetch('/bookings/' + r.bookingId + '/' + path, { method: 'POST', headers: auth() });
     const body = await res.json();
     const status = res.ok ? body.status : body.status || 'error';
-    st.className = 'st status-' + status;
-    st.textContent = ({ confirmed: '확정됨', cancelled: '취소됨', expired: '홀드가 만료되었습니다' })[status] || status;
-    if (status !== 'held') { ok.disabled = no.disabled = true; clearInterval(tick); left.textContent = ''; }
+    show(status);
+    if (status === 'confirmed' && r.replacesBookingId && cardsById.has(r.replacesBookingId)) {
+      cardsById.get(r.replacesBookingId).show('cancelled', '새 시간으로 변경되어 취소됨');
+    }
+    // 원래 예약을 취소하면 서버가 진행 중인 변경 홀드도 같이 취소한다.
+    if (status === 'cancelled' && path === 'cancel') {
+      for (const c of cardsById.values()) if (c.replaces === r.bookingId && c.card.dataset.status !== 'confirmed') c.show('cancelled', '원래 예약이 취소되어 같이 취소됨');
+    }
   };
   ok.onclick = () => act('confirm');
   no.onclick = () => act('cancel');

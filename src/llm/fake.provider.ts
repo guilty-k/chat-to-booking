@@ -115,6 +115,22 @@ export function decide(messages: LlmMessage[], tools: string[]): Plan {
 
   if (last?.role === 'tool') {
     const r = last.result as Record<string, unknown>;
+    const intent = changeIntent(lastUserText(messages));
+    if (last.name === 'list_bookings') return afterListBookings(r, intent, idBase, has);
+    if (last.name === 'cancel_booking') return { text: cancelReply(r), toolCalls: [] };
+    if (last.name === 'reschedule_booking') return { text: rescheduleReply(r), toolCalls: [] };
+    if (last.name === 'list_slots' && intent.kind === 'change' && intent.hour !== undefined && has('reschedule_booking')) {
+      const target = activeBookings(findLastToolResult(messages, 'list_bookings')?.result)[0];
+      const slots = (r.slots as Array<{ id: string; startsAt: string }>) ?? [];
+      const slot = slots.find((s) => kstHour(s.startsAt) === intent.hour);
+      if (target && slot) {
+        return {
+          text: '그 시간으로 바꿀 자리를 잡아 볼게요.',
+          toolCalls: [{ id: `${idBase}_reschedule`, name: 'reschedule_booking', args: { bookingId: target.id, slotId: slot.id } }],
+        };
+      }
+      if (target) return { text: `${intent.hour}시에는 빈 자리가 없어요. 다른 시간을 알려 주시겠어요?`, toolCalls: [] };
+    }
     if (last.name === 'search_services') {
       const services = (r.services as Array<{ id: string; name: string; basePrice: number }>) ?? [];
       if (services.length === 0) {
@@ -146,6 +162,14 @@ export function decide(messages: LlmMessage[], tools: string[]): Plan {
 
   const userText = stripFaults(last?.role === 'user' ? last.text : '');
 
+  // 취소·변경 요청은 먼저 이 대화의 예약 목록을 본다(어느 예약인지 ID를 모르므로).
+  if (changeIntent(userText).kind !== 'none' && has('list_bookings')) {
+    return {
+      text: '잡아 둔 예약을 확인할게요.',
+      toolCalls: [{ id: `${idBase}_bookings`, name: 'list_bookings', args: {} }],
+    };
+  }
+
   // 시간을 말했고 앞에서 빈 시간을 보여 준 적이 있으면 홀드한다.
   const hour = /(\d{1,2})\s*시/.exec(userText);
   const lastSlots = findLastToolResult(messages, 'list_slots');
@@ -176,6 +200,74 @@ export function decide(messages: LlmMessage[], tools: string[]): Plan {
     text: `말씀하신 내용("${userText}")을 확인했어요. 집 안 어느 곳이 어떤 상태인지 알려 주시면 맞는 서비스를 찾아 드릴게요.`,
     toolCalls: [],
   };
+}
+
+type Intent = { kind: 'cancel' } | { kind: 'change'; hour?: number } | { kind: 'none' };
+
+/** 취소·변경 요청인지 본다. "취소"가 있으면 취소, "바꿔/변경/옮겨"가 있으면 변경(시간을 말했으면 그 시각). */
+export function changeIntent(text: string): Intent {
+  if (/취소/.test(text)) return { kind: 'cancel' };
+  if (/바꿔|바꾸|변경|옮겨/.test(text)) {
+    const h = /(\d{1,2})\s*시/.exec(text);
+    return { kind: 'change', hour: h ? Number(h[1]) : undefined };
+  }
+  return { kind: 'none' };
+}
+
+function lastUserText(messages: LlmMessage[]): string {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m.role === 'user') return stripFaults(m.text);
+  }
+  return '';
+}
+
+type BookingItem = { id: string; serviceId: string; status: string; startsAt: string; replacesBookingId?: string };
+
+/** 아직 살아 있는 예약(홀드·확정)을 최근 순으로. */
+function activeBookings(result: unknown): BookingItem[] {
+  const list = ((result as { bookings?: BookingItem[] } | undefined)?.bookings ?? []) as BookingItem[];
+  return list.filter((b) => b.status === 'held' || b.status === 'confirmed');
+}
+
+function afterListBookings(r: Record<string, unknown>, intent: Intent, idBase: string, has: (n: string) => boolean): Plan {
+  const target = activeBookings(r)[0];
+  if (!target) return { text: '이 대화에서 잡아 둔 예약이 없어요.', toolCalls: [] };
+  const when = formatKst(target.startsAt);
+  if (intent.kind === 'cancel' && has('cancel_booking')) {
+    return {
+      text: `${when} 예약을 취소할게요.`,
+      toolCalls: [{ id: `${idBase}_cancel`, name: 'cancel_booking', args: { bookingId: target.id } }],
+    };
+  }
+  if (intent.kind === 'change') {
+    if (intent.hour === undefined) return { text: `${when} 예약을 몇 시로 바꿔 드릴까요?`, toolCalls: [] };
+    if (has('list_slots')) {
+      return {
+        text: `${when} 예약을 ${intent.hour}시로 바꿀 수 있는지 볼게요.`,
+        toolCalls: [{ id: `${idBase}_slots`, name: 'list_slots', args: { serviceId: target.serviceId } }],
+      };
+    }
+  }
+  return { text: `${when} 예약이 있어요.`, toolCalls: [] };
+}
+
+function cancelReply(r: Record<string, unknown>): string {
+  if (r.status === 'cancelled') return '홀드를 취소하고 자리를 돌려놓았어요.';
+  if (r.status === 'requires_customer_action') {
+    return "확정된 예약은 제가 취소할 수 없어요. 화면의 '예약 취소'를 직접 눌러 주세요.";
+  }
+  if (r.error) return '그 예약을 찾지 못했어요.';
+  return '이미 취소되었거나 만료된 예약이에요.';
+}
+
+function rescheduleReply(r: Record<string, unknown>): string {
+  if (r.status === 'held') {
+    return `${formatKst(String(r.startsAt))}로 바꿀 자리를 잡아 두었어요. ${Math.round(Number(r.holdSeconds) / 60)}분 안에 화면의 '예약 확정'을 누르시면 원래 ${formatKst(String(r.previousStartsAt))} 예약은 취소되고 새 시간으로 바뀌어요.`;
+  }
+  if (r.error) return '그 예약이나 시간을 찾지 못했어요.';
+  const reason = ({ sold_out: '자리가 없어요', past_slot: '이미 지난 시간이에요', same_slot: '지금 예약과 같은 시간이에요', booking_closed: '바꿀 예약이 이미 닫혔어요' } as Record<string, string>)[String(r.reason)];
+  return `바꿀 수 없어요(${reason ?? String(r.reason)}). 다른 시간을 알려 주시겠어요?`;
 }
 
 function findLastToolResult(messages: LlmMessage[], name: string) {
