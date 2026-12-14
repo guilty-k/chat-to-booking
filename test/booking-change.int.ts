@@ -212,4 +212,47 @@ describe('대화로 예약 취소·변경', () => {
     await expectSlotsConsistent();
     expect(outcomes.size).toBeGreaterThan(0);
   });
+
+  it('다른 서비스의 슬롯으로도 바꿀 수 있고, 새 홀드는 그 서비스·가격을 따르며 확정하면 원래 예약이 취소된다', async () => {
+    const conv = await newConversation();
+    const { bookingId } = await holdOnce(conv);
+    expect((await customer(conv, bookingId, 'confirm')).status).toBe(200);
+    const original = await bookings.get(bookingId);
+
+    // 빈 시간은 list_slots가 만든다(모델이 다른 서비스의 빈 시간을 보는 흐름과 같다).
+    await run(conv, 'list_slots', { serviceId: 'svc_move_clean' });
+    const target = (
+      await ctx.db.query<{ id: string; base_price: number; name: string }>(
+        `SELECT sl.id, sv.base_price, sv.name FROM slots sl JOIN services sv ON sv.id = sl.service_id
+         WHERE sl.service_id = 'svc_move_clean' AND sl.starts_at > now() AND sl.reserved < sl.capacity ORDER BY sl.starts_at LIMIT 1`,
+      )
+    )[0];
+    const r = await run(conv, 'reschedule_booking', { bookingId, slotId: target.id });
+    expect(r.result).toMatchObject({
+      status: 'held',
+      replacesBookingId: bookingId,
+      serviceId: 'svc_move_clean',
+      serviceName: target.name,
+      serviceChanged: true,
+      price: target.base_price,
+      previousPrice: original.price,
+    });
+    const changeId = (r.result as any).bookingId;
+    const held = await bookings.get(changeId);
+    expect(held).toMatchObject({ service_id: 'svc_move_clean', price: target.base_price, address: original.address });
+    await expectSlotsConsistent();
+
+    expect((await customer(conv, changeId, 'confirm')).status).toBe(200);
+    expect((await bookings.get(bookingId)).status).toBe('cancelled');
+    expect((await bookings.get(changeId)).status).toBe('confirmed');
+    await expectSlotsConsistent();
+  });
+
+  it('같은 서비스로 바꾸면 serviceChanged는 false이고 가격은 그대로다', async () => {
+    const conv = await newConversation();
+    const { bookingId, other } = await holdOnce(conv);
+    const r = await run(conv, 'reschedule_booking', { bookingId, slotId: other.id });
+    const original = await bookings.get(bookingId);
+    expect(r.result).toMatchObject({ status: 'held', serviceChanged: false, price: original.price, previousPrice: original.price });
+  });
 });
