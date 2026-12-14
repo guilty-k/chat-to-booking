@@ -228,7 +228,8 @@ async function stream(url, init) {
     const res = await fetch(url, { ...init, headers: { ...(init && init.headers), ...auth() }, signal: state.abort.signal });
     if (!res.ok) {
       const body = await res.json().catch(() => ({}));
-      add('note err', '요청 실패 ' + res.status + ' ' + (body.message || body.code || ''));
+      if (body.code === 'token_expired' || body.code === 'token_revoked') add('note err', body.message + ' (새 대화 버튼)');
+      else add('note err', '요청 실패 ' + res.status + ' ' + (body.message || body.code || ''));
       state.abort = null; setRunning(false); return;
     }
     if (res.headers.get('x-turn-id')) state.turnId = res.headers.get('x-turn-id');

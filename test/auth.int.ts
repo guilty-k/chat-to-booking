@@ -106,4 +106,55 @@ describe('대화 접근 토큰', () => {
     const res = await fetch(`${base}/conversations/${rows[0].id}/messages`, { headers: store.auth(other) });
     expect(res.status).toBe(404);
   });
+
+  it('폐기한 토큰은 대화·턴·예약 모두 401 token_revoked이고, 폐기는 다시 해도 204다', async () => {
+    const { conv, turnId, bookingId } = await conversationWithHold();
+    const del = () => fetch(`${base}/conversations/${conv}/token`, { method: 'DELETE', headers: store.auth(conv) });
+    expect((await del()).status).toBe(204);
+    expect((await del()).status).toBe(204);
+    for (const [url, init] of [
+      [`${base}/conversations/${conv}/messages`, {}],
+      [`${base}/turns/${turnId}`, {}],
+      [`${base}/bookings/${bookingId}/confirm`, { method: 'POST' }],
+    ] as const) {
+      const res = await fetch(url, { ...init, headers: store.auth(conv) });
+      expect(res.status).toBe(401);
+      expect(((await res.json()) as any).code).toBe('token_revoked');
+    }
+    const turn = await fetch(`${base}/conversations/${conv}/turns`, post({ message: '안녕하세요' }, store.auth(conv)));
+    expect(turn.status).toBe(401);
+    const b = await ctx.db.query<{ status: string }>('SELECT status FROM bookings WHERE id = $1', [bookingId]);
+    expect(b[0].status).toBe('held');
+  });
+
+  it('남의 토큰으로는 폐기할 수 없고(404), 그 대화는 그대로 쓸 수 있다', async () => {
+    const conv = await store.create(base);
+    const other = await store.create(base);
+    const res = await fetch(`${base}/conversations/${conv}/token`, { method: 'DELETE', headers: store.auth(other) });
+    expect(res.status).toBe(404);
+    expect((await fetch(`${base}/conversations/${conv}/messages`, { headers: store.auth(conv) })).status).toBe(200);
+  });
+
+  it('마지막 사용 뒤 30일이 지나면 401 token_expired이고, 틀린 토큰에는 만료를 알리지 않는다', async () => {
+    const conv = await store.create(base);
+    const other = await store.create(base);
+    await ctx.db.query(`UPDATE conversations SET token_last_used_at = now() - interval '31 days' WHERE id = $1`, [conv]);
+    const res = await fetch(`${base}/conversations/${conv}/messages`, { headers: store.auth(conv) });
+    expect(res.status).toBe(401);
+    expect(((await res.json()) as any).code).toBe('token_expired');
+    expect((await fetch(`${base}/conversations/${conv}/messages`, { headers: store.auth(other) })).status).toBe(404);
+  });
+
+  it('쓸 때마다 만료가 밀리되, 사용 시각은 1분에 한 번만 쓴다', async () => {
+    const conv = await store.create(base);
+    const at = async () =>
+      (await ctx.db.query<{ t: Date }>('SELECT token_last_used_at AS t FROM conversations WHERE id = $1', [conv]))[0].t.getTime();
+    await ctx.db.query(`UPDATE conversations SET token_last_used_at = now() - interval '29 days' WHERE id = $1`, [conv]);
+    const old = await at();
+    expect((await fetch(`${base}/conversations/${conv}/messages`, { headers: store.auth(conv) })).status).toBe(200);
+    const renewed = await at();
+    expect(renewed - old).toBeGreaterThan(28 * 86400_000);
+    expect((await fetch(`${base}/conversations/${conv}/messages`, { headers: store.auth(conv) })).status).toBe(200);
+    expect(await at()).toBe(renewed);
+  });
 });
