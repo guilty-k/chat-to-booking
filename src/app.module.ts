@@ -1,3 +1,4 @@
+import { CleanupService } from "./db/cleanup.service";
 import { RateLimitService } from "./auth/rate-limit.service";
 import { AccessLogMiddleware } from './observability/access-log.middleware';
 import { NoticesController } from './outbox/notices.controller';
@@ -31,6 +32,7 @@ import { TurnsController } from "./turns/turns.controller";
   providers: [
     MetricsService,
     AccessService,
+    CleanupService,
     RateLimitService,
     TurnHub,
     TurnService,
