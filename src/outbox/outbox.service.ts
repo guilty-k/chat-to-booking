@@ -12,8 +12,8 @@ export const ESTIMATE_REQUEST = 'partner.estimate_request';
  * 다시 시도할 행(pending)은 알리지 않는다. 같은 행의 알림은 하나뿐이다(outbox_id 유니크).
  */
 const NOTICE_INSERT = `
-  INSERT INTO notices (conversation_id, outbox_id, status, text)
-  SELECT u.conversation_id, u.id, u.status,
+  INSERT INTO notices (conversation_id, outbox_id, request_id, reference, status, text)
+  SELECT u.conversation_id, u.id, u.id, u.result->>'reference', u.status,
          CASE u.status
            WHEN 'delivered' THEN format('현장 견적 요청(%s)이 업체에 접수됐습니다. 접수 번호 %s. 업체가 방문 일정을 연락드립니다.',
                                         coalesce(s.name, u.payload->>'serviceId'), u.result->>'reference')

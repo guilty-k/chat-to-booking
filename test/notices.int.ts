@@ -1,3 +1,4 @@
+import { CleanupService } from '../src/db/cleanup.service';
 import { toApiMessages } from '../src/llm/anthropic.provider';
 import { LLM_PRIMARY, LlmMessage, LlmProvider } from '../src/llm/types';
 import { ToolRegistry } from '../src/tools/tool-registry';
@@ -159,5 +160,26 @@ describe('견적 요청 결과 알림', () => {
     expect([401, 403, 404]).toContain(res.status);
     const bad = await fetch(`${base}/conversations/${mine}/notices?after=abc`, { headers: auth(mine) });
     expect(bad.status).toBe(400);
+  });
+
+  it('정리 작업이 오래된 아웃박스 행을 지운 뒤에도 견적 확인은 알림으로 상태와 접수 번호를 답한다', async () => {
+    const conv = await store.create(base);
+    await send(conv, '이사 청소 현장 견적 받고 싶어요, 종로구 율곡로 1');
+    const list = await until(() => notices(conv), (l) => l.length > 0);
+    expect(list[0]).toMatchObject({ status: 'delivered' });
+    const out = (await ctx.db.query<any>('SELECT id, result FROM outbox WHERE conversation_id = $1', [conv]))[0];
+    await ctx.db.query(`UPDATE outbox SET delivered_at = now() - interval '31 days' WHERE id = $1`, [out.id]);
+    await ctx.app.get(CleanupService).run();
+    expect(await ctx.db.query('SELECT 1 FROM outbox WHERE id = $1', [out.id])).toEqual([]);
+
+    const r = await send(conv, '견적 요청 어떻게 됐어요?');
+    const checked = r.events.find((e: SseEvent) => e.event === 'tool_result' && e.data.name === 'check_estimate_request')!;
+    expect(checked.data.status).toBe('succeeded');
+    expect(checked.data.result).toMatchObject({
+      requestId: out.id,
+      status: 'delivered',
+      reference: out.result.reference,
+      archived: true,
+    });
   });
 });
