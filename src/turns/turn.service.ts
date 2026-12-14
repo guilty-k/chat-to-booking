@@ -10,6 +10,7 @@ import { randomUUID } from 'node:crypto';
 import { DbService, Queryable } from '../db/db.service';
 import { PgBus } from '../db/pg-bus';
 import { ModelCaller } from '../llm/model-caller';
+import { MetricsService } from '../observability/metrics.service';
 import { LlmMessage, ProviderError, ToolCall } from '../llm/types';
 import { ToolRegistry } from '../tools/tool-registry';
 import { AbortReason, TERMINAL_EVENTS, TurnEvent, TurnHub } from './turn-hub';
@@ -55,7 +56,10 @@ export class TurnService implements OnModuleInit, BeforeApplicationShutdown {
     private readonly hub: TurnHub,
     private readonly model: ModelCaller,
     private readonly tools: ToolRegistry,
-  ) {}
+    private readonly metrics: MetricsService,
+  ) {
+    metrics.watchRunningTurns(() => this.running.size);
+  }
 
   /**
    * 인스턴스 사이 신호를 받고, 임대 갱신과 회수 작업을 건다.
@@ -115,7 +119,7 @@ export class TurnService implements OnModuleInit, BeforeApplicationShutdown {
    * 여러 인스턴스가 동시에 돌려도 SKIP LOCKED로 같은 턴을 두 번 닫지 않는다.
    */
   async reapStale(): Promise<number> {
-    return this.db.tx(async (c) => {
+    const reaped = await this.db.tx(async (c) => {
       const stale = await c.query<{ id: string }>(
         `SELECT id FROM turns
          WHERE status = 'running' AND heartbeat_at < now() - make_interval(secs => $1)
@@ -136,8 +140,13 @@ export class TurnService implements OnModuleInit, BeforeApplicationShutdown {
         );
         await this.insertEvent(c, id, { seq: next.rows[0].seq, type: 'turn_failed', data: { code: 'owner_lost', message } });
       }
-      return stale.rowCount ?? 0;
+      return stale.rows.map((r) => r.id);
     });
+    if (reaped.length > 0) {
+      this.metrics.turnsReaped.inc(reaped.length);
+      this.log.warn({ event: 'turns_reaped', instance: this.instanceId, turnIds: reaped });
+    }
+    return reaped.length;
   }
 
   /** 이벤트 저장과 다른 인스턴스로 가는 신호를 한 문장으로 보낸다. 트랜잭션 안이면 신호는 커밋 때 나간다. */
@@ -219,6 +228,7 @@ export class TurnService implements OnModuleInit, BeforeApplicationShutdown {
       });
 
     if (!result.replayed) {
+      this.metrics.turnsStarted.inc();
       const abort = this.hub.open(result.turnId);
       const p = this.run(result.turnId, conversationId, abort.signal)
         .catch((err) => this.log.error(`turn ${result.turnId} crashed: ${err}`))
@@ -245,9 +255,15 @@ export class TurnService implements OnModuleInit, BeforeApplicationShutdown {
 
   private async run(turnId: string, conversationId: string, signal: AbortSignal): Promise<void> {
     let seq = 0;
+    // 턴이 끝날 때 남기는 한 줄 로그와 지표의 재료.
+    const startedAt = Date.now();
+    let firstTextMs: number | undefined;
+    let modelCalls = 0;
+    let toolCount = 0;
     const write = async (type: string, data: Record<string, unknown>, client: Queryable) => {
       const ev: TurnEvent = { seq: ++seq, type, data };
       await this.insertEvent(client, turnId, ev);
+      this.metrics.turnEvents.inc({ type });
       return ev;
     };
     const emit = async (type: string, data: Record<string, unknown>) => {
@@ -276,8 +292,29 @@ export class TurnService implements OnModuleInit, BeforeApplicationShutdown {
         }
         return write(`turn_${status}`, code ? { code, message } : {}, c);
       });
-      if (ev) this.hub.publish(turnId, ev);
-      else this.log.warn(`turn ${turnId}: 이미 닫힌 턴이라 ${status} 기록을 건너뜁니다.`);
+      if (!ev) {
+        this.log.warn({ event: 'turn_end_skipped', turnId, instance: this.instanceId, status, reason: 'already_closed' });
+        return;
+      }
+      this.hub.publish(turnId, ev);
+      const durationMs = Date.now() - startedAt;
+      this.metrics.turnsFinished.inc({ status, code: code ?? '' });
+      this.metrics.turnDuration.observe({ status }, durationMs / 1000);
+      this.log.log({
+        event: 'turn_finished',
+        turnId,
+        conversationId,
+        instance: this.instanceId,
+        status,
+        code,
+        provider: provider ?? null,
+        durationMs,
+        firstTextMs: firstTextMs ?? null,
+        modelCalls,
+        toolCalls: toolCount,
+        events: seq,
+        partialChars: partial.length,
+      });
     };
 
     /**
@@ -299,6 +336,10 @@ export class TurnService implements OnModuleInit, BeforeApplicationShutdown {
         const text = buf;
         buf = '';
         await emit('text_delta', { text });
+        if (firstTextMs === undefined) {
+          firstTextMs = Date.now() - startedAt;
+          this.metrics.firstText.observe(firstTextMs / 1000);
+        }
       });
       chain.catch((err) => {
         writeError = err;
@@ -322,6 +363,7 @@ export class TurnService implements OnModuleInit, BeforeApplicationShutdown {
       const history = await this.loadHistory(conversationId);
       for (let step = 0; step < MAX_MODEL_STEPS; step++) {
         partialText = '';
+        modelCalls++;
         const toolCalls: ToolCall[] = [];
 
         for await (const ev of this.model.stream({
@@ -345,6 +387,7 @@ export class TurnService implements OnModuleInit, BeforeApplicationShutdown {
             await this.db.query('UPDATE turns SET provider = $2 WHERE id = $1', [turnId, ev.name]);
             await emit('provider', { name: ev.name });
           } else if (ev.type === 'attempt_failed') {
+            this.metrics.attemptFailures.inc({ provider: ev.provider, code: ev.code, next: ev.next });
             const { type: _t, ...rest } = ev;
             await emit('attempt_failed', rest);
           }
@@ -357,6 +400,7 @@ export class TurnService implements OnModuleInit, BeforeApplicationShutdown {
 
         // tool 실행에는 취소 신호를 넘기지 않는다. 시작한 tool은 끝까지 실행하고 결과를 남긴다.
         for (const call of toolCalls) {
+          toolCount++;
           const outcome = await this.tools.execute(call, { conversationId, turnId });
           history.push(
             await this.appendMessage(conversationId, turnId, 'tool', {
@@ -387,7 +431,7 @@ export class TurnService implements OnModuleInit, BeforeApplicationShutdown {
         // 회수된 턴에 이어 쓰려 하면 종료 이벤트와 seq가 겹쳐 PK 위반이 난다. 그게 "임대를 잃었다"는 신호다.
         const fenced = (err as { code?: string; constraint?: string }).constraint === 'turn_events_pkey';
         await end('failed', pe?.code ?? 'internal', pe ? pe.message : '응답 생성 중 오류가 발생했습니다.', partialText);
-        if (!pe && !fenced) this.log.error(err);
+        if (!pe && !fenced) this.log.error({ event: 'turn_crashed', turnId, instance: this.instanceId, error: String((err as Error)?.stack ?? err) });
       }
     }
   }

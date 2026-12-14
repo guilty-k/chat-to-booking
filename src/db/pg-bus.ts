@@ -77,7 +77,7 @@ export class PgBus implements OnModuleInit, OnApplicationShutdown {
       client.on('error', () => undefined);
       void client.end().catch(() => undefined);
       if (this.closed) return;
-      this.log.warn(`LISTEN 연결이 끊겼습니다(${why}). 다시 연결합니다.`);
+      this.log.warn({ event: 'listen_disconnected', reason: String(why), message: 'LISTEN 연결이 끊겼습니다. 다시 연결합니다.' });
       this.scheduleReconnect();
     };
     client.on('error', (err) => lost(err.message));
