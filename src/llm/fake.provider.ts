@@ -11,6 +11,8 @@ import { LlmEvent, LlmMessage, LlmProvider, LlmRequest, ProviderError, ToolCall 
  *   [[slow]]       토큰 사이 지연을 길게
  *   [[midfail]]    몇 토큰 낸 뒤 503 (출력 뒤 실패)
  *   [[fail-all:503]] 보조 공급자까지 모두 503
+ *   [[fail-after-tool:529]] tool 결과를 넘기는 호출(같은 턴의 두 번째 모델 호출)마다 실패
+ * 상태 코드의 재시도 여부는 실제 공급자와 같다: 408·409·429·5xx만 다시 보내도 되는 오류다.
  *
  * 표식은 기본 공급자(injectFaults=true)에만 적용된다. 보조 공급자는 fail-all만 따른다.
  */
@@ -38,13 +40,16 @@ export class FakeLlmProvider implements LlmProvider {
     const n = (this.calls.get(callKey) ?? 0) + 1;
     this.calls.set(callKey, n);
 
-    if (faults.failStatus && (faults.failTimes === undefined || n <= faults.failTimes)) {
+    const afterTool = req.messages.at(-1)?.role === 'tool';
+    const status =
+      faults.failStatus && (faults.failTimes === undefined || n <= faults.failTimes)
+        ? faults.failStatus
+        : this.injectFaults && afterTool
+          ? all.failAfterTool
+          : undefined;
+    if (status) {
       await sleep(this.tokenDelayMs, req.signal);
-      throw new ProviderError(
-        faults.failStatus === 429 ? 'rate_limited' : 'unavailable',
-        `${this.name}: HTTP ${faults.failStatus}`,
-        true,
-      );
+      throw fakeHttpError(this.name, status);
     }
     if (faults.hang) await sleep(60_000, req.signal);
 
@@ -69,7 +74,15 @@ export class FakeLlmProvider implements LlmProvider {
   }
 }
 
+/** 실제 공급자 어댑터(anthropic.provider)와 같은 분류로 HTTP 오류를 만든다. */
+export function fakeHttpError(name: string, status: number): ProviderError {
+  const retryable = status === 408 || status === 409 || status === 429 || status >= 500;
+  const code = status === 429 ? 'rate_limited' : retryable ? 'unavailable' : 'bad_request';
+  return new ProviderError(code, `${name}: HTTP ${status} (request_id=req_fake_${status})`, retryable);
+}
+
 interface Faults {
+  failAfterTool?: number;
   failStatus?: number;
   failTimes?: number;
   hang?: boolean;
@@ -86,6 +99,8 @@ export function parseFaults(text: string): Faults {
     f.failStatus = Number(fail[1]);
     if (fail[2]) f.failTimes = Number(fail[2]);
   }
+  const afterTool = /\[\[fail-after-tool:(\d{3})\]\]/.exec(text);
+  if (afterTool) f.failAfterTool = Number(afterTool[1]);
   const failAll = /\[\[fail-all:(\d{3})\]\]/.exec(text);
   if (failAll) f.failAll = Number(failAll[1]);
   f.hang = text.includes('[[hang]]');

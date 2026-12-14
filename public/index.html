@@ -192,7 +192,7 @@ function handle(ev) {
     case 'turn_cancelled':
       if (state.bot) state.bot.classList.add('partial');
       state.bot = null; setRunning(false);
-      add('note err', (ev.event === 'turn_failed' ? '응답 실패: ' : '응답 취소: ') + (d.code || '') + (d.message ? ' — ' + d.message : ''));
+      add('note err', ev.event === 'turn_failed' ? '응답 실패: ' + (d.message || d.code || '') : '응답 취소: ' + (d.code || ''));
       break;
   }
 }

@@ -4,6 +4,7 @@ import { DbService, Queryable } from '../db/db.service';
 import { PgBus } from '../db/pg-bus';
 import { ModelCaller } from '../llm/model-caller';
 import { MetricsService } from '../observability/metrics.service';
+import { customerMessage } from '../llm/customer-message';
 import { LlmMessage, ProviderError, ToolCall } from '../llm/types';
 import { ToolRegistry } from '../tools/tool-registry';
 import { AbortReason, TERMINAL_EVENTS, TurnEvent, TurnHub } from './turn-hub';
@@ -128,7 +129,7 @@ export class TurnService implements OnModuleInit, BeforeApplicationShutdown {
           'SELECT COALESCE(MAX(seq), 0) + 1 AS seq FROM turn_events WHERE turn_id = $1',
           [id],
         );
-        const message = '응답을 만들던 서버가 중단되어 응답이 끊겼습니다.';
+        const message = customerMessage('owner_lost');
         await c.query(
           `UPDATE turns SET status = 'failed', error_code = 'owner_lost', error_message = $2, finished_at = now()
            WHERE id = $1`,
@@ -170,7 +171,8 @@ export class TurnService implements OnModuleInit, BeforeApplicationShutdown {
       [turnId],
     );
     if (!rows[0]) throw new NotFoundException('turn not found');
-    return rows[0];
+    const t = rows[0];
+    return t.status === 'failed' ? { ...t, error_message: customerMessage(t.error_code) } : t;
   }
 
   async listMessages(conversationId: string) {
@@ -300,7 +302,8 @@ export class TurnService implements OnModuleInit, BeforeApplicationShutdown {
           // 출력 도중 끊긴 응답도 고객이 본 만큼은 기록에 남긴다.
           await this.appendMessage(conversationId, turnId, 'assistant', { text: partial, toolCalls: [], partial: true }, c);
         }
-        return write(`turn_${status}`, code ? { code, message } : {}, c);
+        // 원문(message)은 turns.error_message와 로그에만 두고, 고객에게는 코드별 문장을 보낸다.
+        return write(`turn_${status}`, code ? { code, message: status === 'failed' ? customerMessage(code) : message } : {}, c);
       });
       if (!ev) {
         this.log.warn({ event: 'turn_end_skipped', turnId, instance: this.instanceId, status, reason: 'already_closed' });
@@ -398,7 +401,8 @@ export class TurnService implements OnModuleInit, BeforeApplicationShutdown {
             await emit('provider', { name: ev.name });
           } else if (ev.type === 'attempt_failed') {
             this.metrics.attemptFailures.inc({ provider: ev.provider, code: ev.code, next: ev.next });
-            const { type: _t, ...rest } = ev;
+            const { type: _t, message: raw, ...rest } = ev;
+            this.log.warn({ event: 'llm_attempt_failed', turnId, provider: ev.provider, code: ev.code, next: ev.next, message: raw });
             await emit('attempt_failed', rest);
           }
         }
