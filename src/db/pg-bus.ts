@@ -2,8 +2,8 @@ import { Injectable, Logger, OnApplicationShutdown, OnModuleInit } from '@nestjs
 import { Client } from 'pg';
 import { DbService, Queryable } from './db.service';
 
-export type BusChannel = 'turn_ev' | 'turn_ctl';
-const CHANNELS: BusChannel[] = ['turn_ev', 'turn_ctl'];
+export type BusChannel = 'turn_ev' | 'turn_ctl' | 'outbox';
+const CHANNELS: BusChannel[] = ['turn_ev', 'turn_ctl', 'outbox'];
 
 /**
  * 인스턴스 사이의 신호 통로. PostgreSQL LISTEN/NOTIFY를 쓴다.

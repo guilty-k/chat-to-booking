@@ -117,6 +117,36 @@ export function decide(messages: LlmMessage[], tools: string[]): Plan {
     const r = last.result as Record<string, unknown>;
     const intent = changeIntent(lastUserText(messages));
     if (last.name === 'list_bookings') return afterListBookings(r, intent, idBase, has);
+    if (last.name === 'request_onsite_estimate') {
+      return r.status === 'queued'
+        ? { text: '현장 견적 요청을 접수했어요. 업체에 전달되면 담당자가 연락드려요. 진행 상황이 궁금하시면 "견적 요청 어떻게 됐어요?"라고 물어봐 주세요.', toolCalls: [] }
+        : { text: '견적 요청을 접수하지 못했어요. 서비스와 주소를 다시 알려 주시겠어요?', toolCalls: [] };
+    }
+    if (last.name === 'check_estimate_request') {
+      const text =
+        r.status === 'delivered'
+          ? `업체에 전달됐어요(접수 번호 ${String(r.reference)}). 담당자가 곧 연락드릴 거예요.`
+          : r.status === 'failed'
+            ? '업체에 전달하지 못했어요. 상담원이 확인해 연락드릴게요.'
+            : r.error
+              ? '그 견적 요청을 찾지 못했어요.'
+              : '아직 업체에 전달하는 중이에요. 조금 뒤에 다시 확인해 주세요.';
+      return { text, toolCalls: [] };
+    }
+    if (last.name === 'search_services' && wantsEstimate(lastUserRaw(messages)) && has('request_onsite_estimate')) {
+      const top = ((r.services as Array<{ id: string; name: string }>) ?? [])[0];
+      const raw = lastUserRaw(messages);
+      const address = extractAddress(stripFaults(raw));
+      if (top && address) {
+        return {
+          text: `'${top.name}' 현장 견적을 업체에 요청할게요.`,
+          toolCalls: [
+            { id: `${idBase}_estimate`, name: 'request_onsite_estimate', args: { serviceId: top.id, address, note: raw } },
+          ],
+        };
+      }
+      if (top) return { text: `'${top.name}' 현장 견적을 요청하려면 주소를 알려 주세요.`, toolCalls: [] };
+    }
     if (last.name === 'cancel_booking') return { text: cancelReply(r), toolCalls: [] };
     if (last.name === 'reschedule_booking') return { text: rescheduleReply(r), toolCalls: [] };
     if (last.name === 'list_slots' && intent.kind === 'change' && intent.hour !== undefined && has('reschedule_booking')) {
@@ -161,6 +191,18 @@ export function decide(messages: LlmMessage[], tools: string[]): Plan {
   }
 
   const userText = stripFaults(last?.role === 'user' ? last.text : '');
+
+  // 견적 진행 상황을 물으면 마지막으로 접수한 요청을 확인한다.
+  if (/견적/.test(userText) && /어떻게|됐|상태|진행/.test(userText) && has('check_estimate_request')) {
+    const req = findLastToolResult(messages, 'request_onsite_estimate')?.result as { requestId?: string } | undefined;
+    if (req?.requestId) {
+      return {
+        text: '견적 요청 상황을 확인할게요.',
+        toolCalls: [{ id: `${idBase}_check`, name: 'check_estimate_request', args: { requestId: req.requestId } }],
+      };
+    }
+    return { text: '이 대화에서 접수한 견적 요청이 없어요.', toolCalls: [] };
+  }
 
   // 취소·변경 요청은 먼저 이 대화의 예약 목록을 본다(어느 예약인지 ID를 모르므로).
   if (changeIntent(userText).kind !== 'none' && has('list_bookings')) {
@@ -212,6 +254,20 @@ export function changeIntent(text: string): Intent {
     return { kind: 'change', hour: h ? Number(h[1]) : undefined };
   }
   return { kind: 'none' };
+}
+
+/** 현장 견적을 원하는 말인지. 진행 상황을 묻는 말은 뺀다. */
+export function wantsEstimate(text: string): boolean {
+  return /견적/.test(text) && !/어떻게|됐|상태|진행/.test(text);
+}
+
+/** 마지막 고객 메시지 원문(장애 표식 포함). 업체 장애 표식은 견적 메모로 넘겨야 해서 지우지 않는다. */
+function lastUserRaw(messages: LlmMessage[]): string {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m.role === 'user') return m.text;
+  }
+  return '';
 }
 
 function lastUserText(messages: LlmMessage[]): string {

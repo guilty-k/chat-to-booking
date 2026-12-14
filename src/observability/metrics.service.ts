@@ -97,6 +97,45 @@ export class MetricsService {
     });
   }
 
+  readonly outboxDeliveries = new Counter({
+    name: 'chat_outbox_deliveries_total',
+    help: '아웃박스 전달 시도 결과(delivered·retry·failed)',
+    labelNames: ['kind', 'result'] as const,
+    registers: [this.registry],
+  });
+
+  /** 아웃박스 적체는 긁을 때 DB에서 센다(모든 인스턴스가 같은 값을 낸다). */
+  watchOutbox(read: () => Promise<{ pending: number; oldestSeconds: number; failed: number }>): void {
+    const registers = [this.registry];
+    let last: Promise<{ pending: number; oldestSeconds: number; failed: number }> | undefined;
+    // 한 번 긁을 때 게이지 셋이 각각 collect를 부르므로 같은 조회를 나눠 쓴다.
+    const once = () => (last ??= read().finally(() => setImmediate(() => (last = undefined))));
+    new Gauge({
+      name: 'chat_outbox_pending',
+      help: '아직 보내지 못한 아웃박스 행 수',
+      registers,
+      async collect() {
+        this.set((await once()).pending);
+      },
+    });
+    new Gauge({
+      name: 'chat_outbox_oldest_pending_seconds',
+      help: '가장 오래 기다린 미전달 행의 나이',
+      registers,
+      async collect() {
+        this.set((await once()).oldestSeconds);
+      },
+    });
+    new Gauge({
+      name: 'chat_outbox_failed',
+      help: '전달을 포기한 아웃박스 행 수(사람이 볼 것)',
+      registers,
+      async collect() {
+        this.set((await once()).failed);
+      },
+    });
+  }
+
   /** 도는 턴 수는 TurnService가 알려 준다(순환 의존을 피하려고 함수로 받는다). */
   watchRunningTurns(count: () => number): void {
     new Gauge({
