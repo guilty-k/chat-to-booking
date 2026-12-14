@@ -78,7 +78,16 @@ export class EstimateTools implements OnModuleInit {
         [requestId, ctx.conversationId, ESTIMATE_REQUEST],
       );
       const r = rows.rows[0];
-      if (!r) throw new ToolInputError('unknown_request');
+      if (!r) {
+        // 끝나고 오래된 요청은 정리 작업이 아웃박스 행을 지웠을 수 있다. 결과 알림이 남아 있으면 그것으로 답한다.
+        const n = await c.query<{ status: string; reference: string | null }>(
+          `SELECT status, reference FROM notices WHERE request_id = $1 AND conversation_id = $2 ORDER BY id LIMIT 1`,
+          [requestId, ctx.conversationId],
+        );
+        const notice = n.rows[0];
+        if (!notice) throw new ToolInputError('unknown_request');
+        return { requestId, status: notice.status, ...(notice.reference ? { reference: notice.reference } : {}), archived: true };
+      }
       // 내부 오류 문구는 모델에 넘기지 않는다. 상태만 알려 준다.
       return {
         requestId,
